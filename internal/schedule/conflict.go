@@ -27,7 +27,10 @@ type ConflictPair struct {
 }
 
 var (
-	weekRangeRe   = regexp.MustCompile(`(\d+)(?:-(\d+))?(单|双)?周`)
+	weekRangeRe   = regexp.MustCompile(`(\d+(?:\s*[-~至]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-~至]\s*\d+)?)*)\s*([单双])?周(?:[（(]([单双])周?[）)])?`)
+	weekPartRe    = regexp.MustCompile(`(\d+)(?:\s*[-~至]\s*(\d+))?`)
+	separatorRe   = regexp.MustCompile(`(?i)<br\s*/?>|[\n\r+＋;；]`)
+	shortRe       = regexp.MustCompile(`(\d+)-(\d+)$`)
 	dayRe         = regexp.MustCompile(`(?:星期|周)([一二三四五六日天])`)
 	periodRangeRe = regexp.MustCompile(`(\d+)(?:-(\d+))?节`)
 )
@@ -79,11 +82,7 @@ func dayLabel(d int) string {
 }
 
 func ParseSlots(raw string) []Slot {
-	norm := strings.ReplaceAll(raw, "<br/>", "<br>")
-	norm = strings.ReplaceAll(norm, "<br />", "<br>")
-	norm = strings.ReplaceAll(norm, "＋", "<br>")
-	norm = strings.ReplaceAll(norm, "+", "<br>")
-	parts := strings.Split(norm, "<br>")
+	parts := separatorRe.Split(raw, -1)
 
 	var slots []Slot
 	for _, p := range parts {
@@ -96,25 +95,27 @@ func ParseSlots(raw string) []Slot {
 			continue
 		}
 		var weekMask uint32
-		if wm := weekRangeRe.FindStringSubmatch(p); len(wm) >= 2 {
-			start, _ := strconv.Atoi(wm[1])
+		weeks, parity := "1-20", ""
+		if wm := weekRangeRe.FindStringSubmatch(p); wm != nil {
+			weeks, parity = wm[1], wm[2]
+			if parity == "" {
+				parity = wm[3]
+			}
+		} else if strings.Contains(p, "单周") {
+			parity = "单"
+		} else if strings.Contains(p, "双周") {
+			parity = "双"
+		}
+		for _, part := range weekPartRe.FindAllStringSubmatch(weeks, -1) {
+			start, _ := strconv.Atoi(part[1])
 			end := start
-			if wm[2] != "" {
-				end, _ = strconv.Atoi(wm[2])
+			if part[2] != "" {
+				end, _ = strconv.Atoi(part[2])
 			}
-			parity := wm[3]
-			for w := start; w <= end && w <= 30; w++ {
-				if parity == "单" && w%2 == 0 {
+			for w := max(start, 1); w <= end && w <= 30; w++ {
+				if parity == "单" && w%2 == 0 || parity == "双" && w%2 == 1 {
 					continue
 				}
-				if parity == "双" && w%2 == 1 {
-					continue
-				}
-				weekMask |= 1 << uint(w)
-			}
-		} else {
-			// Default to weeks 1..20 when omitted.
-			for w := 1; w <= 20; w++ {
 				weekMask |= 1 << uint(w)
 			}
 		}
@@ -131,7 +132,6 @@ func ParseSlots(raw string) []Slot {
 			}
 		} else {
 			// Fallback for shorthand like "周三 7-8"
-			shortRe := regexp.MustCompile(`(\d+)-(\d+)$`)
 			if sm := shortRe.FindStringSubmatch(p); len(sm) >= 3 {
 				start, _ := strconv.Atoi(sm[1])
 				end, _ := strconv.Atoi(sm[2])

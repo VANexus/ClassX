@@ -64,6 +64,8 @@ func main() {
 		env("SAMPLE_CSV", "recon/courses-all.csv"),
 	)
 
+	go srv.RunRoundSync(ctx)
+
 	addr := env("LISTEN_ADDR", ":8080")
 	httpSrv := &http.Server{
 		Addr:    addr,

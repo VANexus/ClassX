@@ -3,11 +3,16 @@
 import { useEffect, useState } from "react";
 import type { TelemetryEvent } from "./types";
 
+// Next adds basePath to Link and router navigation, but not browser requests.
+export function apiUrl(path: string) {
+  return (process.env.NEXT_PUBLIC_BASE_PATH ?? "") + path;
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     credentials: "include",
     cache: "no-store",
     headers: {
@@ -41,7 +46,7 @@ export function useTelemetryStream(enabled: boolean) {
 
   useEffect(() => {
     if (!enabled) return;
-    const es = new EventSource("/api/stream", { withCredentials: true });
+    const es = new EventSource(apiUrl("/api/stream"), { withCredentials: true });
     es.onopen = () => setConnected(true);
     es.onerror = () => setConnected(false);
     es.onmessage = (msg) => {

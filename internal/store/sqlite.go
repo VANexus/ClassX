@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -124,6 +125,10 @@ CREATE TABLE IF NOT EXISTS global_courses (
 	teacher TEXT NOT NULL DEFAULT '',
 	schedule_raw TEXT NOT NULL DEFAULT '',
 	room TEXT NOT NULL DEFAULT '',
+	campus TEXT NOT NULL DEFAULT '',
+	credits TEXT NOT NULL DEFAULT '',
+	module TEXT NOT NULL DEFAULT '',
+	course_type TEXT NOT NULL DEFAULT '',
 	capacity INTEGER NOT NULL DEFAULT 0,
 	seats INTEGER NOT NULL DEFAULT 0,
 	conflict_text TEXT NOT NULL DEFAULT '',
@@ -172,6 +177,13 @@ CREATE TABLE IF NOT EXISTS job_targets (
 	FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS job_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+ run_id TEXT NOT NULL, source TEXT NOT NULL, stage TEXT NOT NULL,
+ detail TEXT NOT NULL, at_ms INTEGER NOT NULL, elapsed_us INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS job_events_lookup ON job_events(job_id,id);
 CREATE TABLE IF NOT EXISTS attempts (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	job_id TEXT NOT NULL,
@@ -201,7 +213,53 @@ CREATE TABLE IF NOT EXISTS attempts (
 	for _, q := range alters {
 		_, _ = s.db.Exec(q)
 	}
-	return nil
+	for _, column := range []string{"campus", "credits", "module", "course_type"} {
+		var present bool
+		if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('global_courses') WHERE name=?)", column).Scan(&present); err != nil {
+			return err
+		}
+		if !present {
+			if _, err := s.db.Exec("ALTER TABLE global_courses ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+	}
+	// A zero round follows global settings. Personal schedules can only be
+	// assigned explicitly by the operator, never from the job creation payload.
+	var hasRound int
+	if err := s.db.QueryRow("SELECT count(*) FROM pragma_table_info('jobs') WHERE name='personal_round'").Scan(&hasRound); err != nil {
+		return err
+	}
+	if hasRound == 0 {
+		if _, err := s.db.Exec("ALTER TABLE jobs ADD COLUMN personal_round INTEGER NOT NULL DEFAULT 0 CHECK(personal_round IN (0,2,3,4,5))"); err != nil {
+			return err
+		}
+	}
+	var schemaSQL string
+	if err := s.db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'").Scan(&schemaSQL); err != nil {
+		return err
+	}
+	if strings.Contains(strings.ReplaceAll(schemaSQL, " ", ""), "personal_roundIN(0,3,4)") {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		for _, stmt := range []string{
+			"ALTER TABLE jobs RENAME COLUMN personal_round TO previous_round",
+			"ALTER TABLE jobs ADD COLUMN personal_round INTEGER NOT NULL DEFAULT 0 CHECK(personal_round IN (0,2,3,4,5))",
+			"UPDATE jobs SET personal_round=previous_round",
+			"ALTER TABLE jobs DROP COLUMN previous_round",
+		} {
+			if _, err = tx.Exec(stmt); err != nil {
+				return err
+			}
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return s.migrateSchedule()
 }
 
 type User struct {
@@ -465,7 +523,7 @@ INSERT INTO jwxt_accounts (user_id, student_no, password_ciphertext, session_coo
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(user_id) DO UPDATE SET
 	student_no = excluded.student_no,
-	password_ciphertext = CASE WHEN excluded.password_ciphertext != '' THEN excluded.password_ciphertext ELSE jwxt_accounts.password_ciphertext END,
+	password_ciphertext = CASE WHEN excluded.password_ciphertext != '' OR excluded.student_no != jwxt_accounts.student_no THEN excluded.password_ciphertext ELSE jwxt_accounts.password_ciphertext END,
 	session_cookie_ciphertext = excluded.session_cookie_ciphertext,
 	jx0502zbid = excluded.jx0502zbid,
 	last_verified_at = excluded.last_verified_at,
@@ -492,23 +550,64 @@ func (s *Store) GetJwxtAccount(ctx context.Context, userID string) (*JwxtAccount
 	return &a, nil
 }
 
-func (s *Store) ListActiveJwxtAccounts(ctx context.Context) ([]JwxtAccount, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT user_id, student_no, password_ciphertext, session_cookie_ciphertext, jx0502zbid, last_verified_at, status, last_error, updated_at
-		 FROM jwxt_accounts WHERE session_cookie_ciphertext != '' AND status = 'active'`)
+// Prefer the administrator's view of the shared batch list. Only fetch the
+// encrypted session, and never use a disabled account.
+func (s *Store) RoundSessions(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.session_cookie_ciphertext FROM jwxt_accounts a JOIN users u ON u.id=a.user_id
+ WHERE u.disabled=0 AND a.status='active' AND a.session_cookie_ciphertext!=''
+ ORDER BY (u.role='admin') DESC, a.last_verified_at DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []JwxtAccount
+	var sessions []string
 	for rows.Next() {
-		var a JwxtAccount
-		if err := rows.Scan(&a.UserID, &a.StudentNo, &a.PasswordCiphertext, &a.SessionCookieCiphertext, &a.Jx0502zbid, &a.LastVerifiedAt, &a.Status, &a.LastError, &a.UpdatedAt); err != nil {
+		var cipher string
+		if err := rows.Scan(&cipher); err != nil {
 			return nil, err
 		}
-		out = append(out, a)
+		sessions = append(sessions, cipher)
 	}
-	return out, rows.Err()
+	return sessions, rows.Err()
+}
+
+// Expired accounts with saved credentials remain eligible for later heartbeats.
+func (s *Store) HeartbeatUsers(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.user_id FROM jwxt_accounts a JOIN users u ON a.user_id=u.id
+ WHERE u.disabled=0 AND (a.status='active' OR (a.status='expired' AND a.password_ciphertext!=''))`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// Never let a delayed heartbeat replace a newer login, rebind, or disable.
+func (s *Store) SaveSessionCheck(ctx context.Context, previous JwxtAccount, cipher, status, message string, now int64) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE jwxt_accounts SET session_cookie_ciphertext=?,status=?,last_error=?,
+ last_verified_at=CASE WHEN ?='active' THEN ? ELSE last_verified_at END,updated_at=?
+ WHERE user_id=? AND student_no=? AND session_cookie_ciphertext=? AND password_ciphertext=? AND updated_at=?
+ AND EXISTS (SELECT 1 FROM users WHERE id=? AND disabled=0)`, cipher, status, message, status, now, now,
+		previous.UserID, previous.StudentNo, previous.SessionCookieCiphertext, previous.PasswordCiphertext, previous.UpdatedAt, previous.UserID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("教务账号状态已变化，请重新核验")
+	}
+	return nil
 }
 
 func (s *Store) UpdateJwxtStatus(ctx context.Context, userID, status, lastErr string, verifiedAt int64) error {
@@ -529,6 +628,10 @@ type Course struct {
 	Teacher      string `json:"teacher"`
 	ScheduleRaw  string `json:"scheduleRaw"`
 	Room         string `json:"room"`
+	Campus       string `json:"campus"`
+	Credits      string `json:"credits"`
+	Module       string `json:"module"`
+	CourseType   string `json:"courseType"`
 	Capacity     int    `json:"capacity"`
 	Seats        int    `json:"seats"`
 	ConflictText string `json:"conflictText"`
@@ -537,6 +640,11 @@ type Course struct {
 }
 
 type GlobalSettings struct {
+	RoundNumber         int    `json:"roundNumber"`
+	AutoNext            bool   `json:"autoNext"`
+	FireMode            string `json:"fireMode"`
+	RoundCheckedAt      int64  `json:"roundCheckedAt"`
+	RoundSyncError      string `json:"roundSyncError,omitempty"`
 	FireAt              int64  `json:"fireAt"`
 	LeadMs              int64  `json:"leadMs"`
 	WaveIntervalMs      uint64 `json:"waveIntervalMs"`
@@ -545,22 +653,10 @@ type GlobalSettings struct {
 	CatalogSyncedAt     int64  `json:"catalogSyncedAt"`
 }
 
-func defaultFireAtMs() int64 {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		loc = time.Local
-	}
-	now := time.Now().In(loc)
-	target := time.Date(now.Year(), now.Month(), now.Day(), 12, 30, 0, 0, loc)
-	if !target.After(now) {
-		target = target.Add(24 * time.Hour)
-	}
-	return target.UnixMilli()
-}
-
 func (s *Store) GetGlobalSettings(ctx context.Context) (*GlobalSettings, error) {
 	gs := &GlobalSettings{
-		FireAt:              defaultFireAtMs(),
+		RoundNumber:         4,
+		FireMode:            "auto",
 		LeadMs:              20,
 		WaveIntervalMs:      35,
 		MaxWaves:            12,
@@ -568,8 +664,16 @@ func (s *Store) GetGlobalSettings(ctx context.Context) (*GlobalSettings, error) 
 	}
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = 'global'`).Scan(&raw)
-	if err == nil && raw != "" {
-		_ = json.Unmarshal([]byte(raw), gs)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), gs); err != nil {
+			return nil, err
+		}
+	}
+	if gs.RoundNumber == 0 {
+		gs.RoundNumber = 4
 	}
 	if gs.WaveIntervalMs == 0 {
 		gs.WaveIntervalMs = 35
@@ -584,6 +688,12 @@ func (s *Store) GetGlobalSettings(ctx context.Context) (*GlobalSettings, error) 
 }
 
 func (s *Store) SaveGlobalSettings(ctx context.Context, gs GlobalSettings) error {
+	if gs.RoundNumber == 0 {
+		gs.RoundNumber = 4
+	}
+	if gs.RoundNumber < 2 || gs.RoundNumber > 5 {
+		return errors.New("轮次超出范围")
+	}
 	now := time.Now().UnixMilli()
 	b, err := json.Marshal(gs)
 	if err != nil {
@@ -595,6 +705,17 @@ func (s *Store) SaveGlobalSettings(ctx context.Context, gs GlobalSettings) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Changing the designated round is never consent to enter a different one.
+	var oldRound int
+	err = tx.QueryRowContext(ctx, "SELECT COALESCE(NULLIF(json_extract(value,'$.roundNumber'),0),4) FROM system_settings WHERE key='global'").Scan(&oldRound)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if oldRound != 0 && gs.RoundNumber != oldRound {
+		if _, err = tx.ExecContext(ctx, "UPDATE jobs SET status='draft',updated_at=? WHERE status='armed' AND mode='scheduled' AND personal_round=0", now); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO system_settings (key, value, updated_at) VALUES ('global', ?, ?)
 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
@@ -603,12 +724,16 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 		return err
 	}
 
-	// Sync all draft/armed scheduled jobs to the admin's unified schedule.
-	if gs.FireAt > 0 {
+	// Pending schedules must never be interpreted as an overdue Unix timestamp.
+	if gs.FireAt == 0 {
+		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status='draft',fire_at=0,updated_at=? WHERE mode='scheduled' AND personal_round=0 AND status IN ('armed','draft') AND (fire_at!=0 OR status='armed')`, now); err != nil {
+			return err
+		}
+	} else {
 		_, err = tx.ExecContext(ctx, `
 UPDATE jobs
 SET fire_at = ?, lead_ms = ?, wave_interval_ms = ?, max_waves = ?, max_concurrent_groups = ?, updated_at = ?
-WHERE mode = 'scheduled' AND status IN ('draft', 'armed')`,
+WHERE mode = 'scheduled' AND personal_round=0 AND status IN ('draft', 'armed')`,
 			gs.FireAt, gs.LeadMs, gs.WaveIntervalMs, gs.MaxWaves, gs.MaxConcurrentGroups, now,
 		)
 		if err != nil {
@@ -629,8 +754,9 @@ func (s *Store) ReplaceGlobalCourses(ctx context.Context, courses []Course) erro
 		return err
 	}
 	stmt, err := tx.PrepareContext(ctx, `
-INSERT INTO global_courses (class_id, category, endpoint, course_code, course_name, teacher, schedule_raw, room, capacity, seats, conflict_text, observed_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO global_courses (class_id, category, endpoint, course_code, course_name, teacher, schedule_raw, room,
+	campus, credits, module, course_type, capacity, seats, conflict_text, observed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(class_id) DO UPDATE SET
 	category = excluded.category,
 	endpoint = excluded.endpoint,
@@ -639,6 +765,10 @@ ON CONFLICT(class_id) DO UPDATE SET
 	teacher = excluded.teacher,
 	schedule_raw = excluded.schedule_raw,
 	room = excluded.room,
+	campus = excluded.campus,
+	credits = excluded.credits,
+	module = excluded.module,
+	course_type = excluded.course_type,
 	capacity = excluded.capacity,
 	seats = excluded.seats,
 	conflict_text = excluded.conflict_text,
@@ -656,7 +786,8 @@ ON CONFLICT(class_id) DO UPDATE SET
 		}
 		if _, err := stmt.ExecContext(ctx,
 			c.ClassID, c.Category, c.Endpoint, c.CourseCode, c.CourseName, c.Teacher,
-			c.ScheduleRaw, c.Room, c.Capacity, c.Seats, c.ConflictText, obs,
+			c.ScheduleRaw, c.Room, c.Campus, c.Credits, c.Module, c.CourseType,
+			c.Capacity, c.Seats, c.ConflictText, obs,
 		); err != nil {
 			return err
 		}
@@ -666,7 +797,8 @@ ON CONFLICT(class_id) DO UPDATE SET
 
 func (s *Store) ListGlobalCourses(ctx context.Context) ([]Course, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT class_id, category, endpoint, course_code, course_name, teacher, schedule_raw, room, capacity, seats, conflict_text, observed_at
+SELECT class_id, category, endpoint, course_code, course_name, teacher, schedule_raw, room,
+	campus, credits, module, course_type, capacity, seats, conflict_text, observed_at
 FROM global_courses
 ORDER BY course_name ASC, seats DESC`)
 	if err != nil {
@@ -676,7 +808,9 @@ ORDER BY course_name ASC, seats DESC`)
 	var out []Course
 	for rows.Next() {
 		var c Course
-		if err := rows.Scan(&c.ClassID, &c.Category, &c.Endpoint, &c.CourseCode, &c.CourseName, &c.Teacher, &c.ScheduleRaw, &c.Room, &c.Capacity, &c.Seats, &c.ConflictText, &c.ObservedAt); err != nil {
+		if err := rows.Scan(&c.ClassID, &c.Category, &c.Endpoint, &c.CourseCode, &c.CourseName, &c.Teacher,
+			&c.ScheduleRaw, &c.Room, &c.Campus, &c.Credits, &c.Module, &c.CourseType,
+			&c.Capacity, &c.Seats, &c.ConflictText, &c.ObservedAt); err != nil {
 			return nil, err
 		}
 		c.ID = c.ClassID
@@ -778,6 +912,7 @@ func (s *Store) RecordObservation(ctx context.Context, userID, classID string, s
 }
 
 type Job struct {
+	PersonalRound       int         `json:"personalRound,omitempty"`
 	ID                  string      `json:"id"`
 	UserID              string      `json:"userId"`
 	UserRole            string      `json:"userRole,omitempty"`
@@ -867,9 +1002,37 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	return tx.Commit()
 }
 
+// ArmPersonalJob changes one existing draft. Both ownership and the exact
+// single pending class are checked at write time. No global setting is changed.
+func (s *Store) ArmPersonalJob(ctx context.Context, userID, jobID, classID, name string, round int, fireAt int64) error {
+	now := time.Now().UnixMilli()
+	if (round < 2 || round > 5) || fireAt <= now || name == "" {
+		return errors.New("个人任务轮次、时间或名称无效")
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET name=?, personal_round=?, fire_at=?, status='armed', updated_at=?
+WHERE id=? AND user_id=? AND status='draft' AND mode='scheduled'
+ AND EXISTS (SELECT 1 FROM users u JOIN jwxt_accounts a ON a.user_id=u.id
+             WHERE u.id=jobs.user_id AND u.disabled=0 AND a.status='active' AND a.student_no=u.username)
+ AND (SELECT COUNT(*) FROM job_targets t WHERE t.job_id=jobs.id)=1
+ AND EXISTS (SELECT 1 FROM job_targets t WHERE t.job_id=jobs.id AND t.class_id=? AND t.status='pending')
+ AND NOT EXISTS (SELECT 1 FROM attempts WHERE job_id=jobs.id)`, name, round, fireAt, now, jobID, userID, classID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("未找到匹配的单课程草稿或有效教务账号")
+	}
+	return nil
+}
+
 func (s *Store) ListJobsByUser(ctx context.Context, userID string) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, user_id, name, mode, fire_at, lead_ms, wave_interval_ms, max_waves, max_concurrent_groups, watch_interval_ms, status, last_error, created_at, updated_at
+		`SELECT id, user_id, name, mode, personal_round, fire_at, lead_ms, wave_interval_ms, max_waves, max_concurrent_groups, watch_interval_ms, status, last_error, created_at, updated_at
 		 FROM jobs WHERE user_id = ? ORDER BY created_at DESC`, userID)
 	if err != nil {
 		return nil, err
@@ -878,7 +1041,7 @@ func (s *Store) ListJobsByUser(ctx context.Context, userID string) ([]Job, error
 	var jobs []Job
 	for rows.Next() {
 		var j Job
-		if err := rows.Scan(&j.ID, &j.UserID, &j.Name, &j.Mode, &j.FireAt, &j.LeadMs, &j.WaveIntervalMs, &j.MaxWaves, &j.MaxConcurrentGroups, &j.WatchIntervalMs, &j.Status, &j.LastError, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		if err := rows.Scan(&j.ID, &j.UserID, &j.Name, &j.Mode, &j.PersonalRound, &j.FireAt, &j.LeadMs, &j.WaveIntervalMs, &j.MaxWaves, &j.MaxConcurrentGroups, &j.WatchIntervalMs, &j.Status, &j.LastError, &j.CreatedAt, &j.UpdatedAt); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, j)
@@ -898,7 +1061,7 @@ func (s *Store) ListJobsByUser(ctx context.Context, userID string) ([]Job, error
 
 func (s *Store) ListArmedJobs(ctx context.Context) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT j.id, j.user_id, u.role, j.name, j.mode, j.fire_at, j.lead_ms, j.wave_interval_ms, j.max_waves, j.max_concurrent_groups, j.watch_interval_ms, j.status, j.last_error, j.created_at, j.updated_at
+		`SELECT j.id, j.user_id, u.role, j.name, j.mode, j.personal_round, j.fire_at, j.lead_ms, j.wave_interval_ms, j.max_waves, j.max_concurrent_groups, j.watch_interval_ms, j.status, j.last_error, j.created_at, j.updated_at
 		 FROM jobs j
 		 JOIN users u ON u.id = j.user_id
 		 WHERE j.status = 'armed' AND u.disabled = 0
@@ -910,7 +1073,7 @@ func (s *Store) ListArmedJobs(ctx context.Context) ([]Job, error) {
 	var jobs []Job
 	for rows.Next() {
 		var j Job
-		if err := rows.Scan(&j.ID, &j.UserID, &j.UserRole, &j.Name, &j.Mode, &j.FireAt, &j.LeadMs, &j.WaveIntervalMs, &j.MaxWaves, &j.MaxConcurrentGroups, &j.WatchIntervalMs, &j.Status, &j.LastError, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		if err := rows.Scan(&j.ID, &j.UserID, &j.UserRole, &j.Name, &j.Mode, &j.PersonalRound, &j.FireAt, &j.LeadMs, &j.WaveIntervalMs, &j.MaxWaves, &j.MaxConcurrentGroups, &j.WatchIntervalMs, &j.Status, &j.LastError, &j.CreatedAt, &j.UpdatedAt); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, j)
@@ -930,10 +1093,10 @@ func (s *Store) ListArmedJobs(ctx context.Context) ([]Job, error) {
 
 func (s *Store) GetJob(ctx context.Context, userID, jobID string) (*Job, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, user_id, name, mode, fire_at, lead_ms, wave_interval_ms, max_waves, max_concurrent_groups, watch_interval_ms, status, last_error, created_at, updated_at
+		`SELECT id, user_id, name, mode, personal_round, fire_at, lead_ms, wave_interval_ms, max_waves, max_concurrent_groups, watch_interval_ms, status, last_error, created_at, updated_at
 		 FROM jobs WHERE id = ? AND user_id = ?`, jobID, userID)
 	var j Job
-	if err := row.Scan(&j.ID, &j.UserID, &j.Name, &j.Mode, &j.FireAt, &j.LeadMs, &j.WaveIntervalMs, &j.MaxWaves, &j.MaxConcurrentGroups, &j.WatchIntervalMs, &j.Status, &j.LastError, &j.CreatedAt, &j.UpdatedAt); err != nil {
+	if err := row.Scan(&j.ID, &j.UserID, &j.Name, &j.Mode, &j.PersonalRound, &j.FireAt, &j.LeadMs, &j.WaveIntervalMs, &j.MaxWaves, &j.MaxConcurrentGroups, &j.WatchIntervalMs, &j.Status, &j.LastError, &j.CreatedAt, &j.UpdatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -1039,4 +1202,40 @@ func (s *Store) ListAttempts(ctx context.Context, jobID string) ([]Attempt, erro
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// Old catalog refreshes persisted a synthetic 12:30 value without a source.
+// Preserve explicit settings that don't match that fingerprint.
+func (s *Store) migrateSchedule() error {
+	var raw string
+	var updated int64
+	err := s.db.QueryRow("SELECT value,updated_at FROM system_settings WHERE key='global'").Scan(&raw, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var old GlobalSettings
+	if err = json.Unmarshal([]byte(raw), &old); err != nil {
+		return err
+	}
+	if old.FireMode != "" {
+		return nil
+	}
+	gs, err := s.GetGlobalSettings(context.Background())
+	if err != nil {
+		return err
+	}
+	local := time.UnixMilli(old.FireAt).In(time.FixedZone("CST", 8*3600))
+	catalogDefault := old.CatalogSyncedAt > 0 && updated/1000 == old.CatalogSyncedAt/1000 &&
+		old.FireAt > old.CatalogSyncedAt && old.FireAt-old.CatalogSyncedAt <= int64(24*time.Hour/time.Millisecond) &&
+		local.Hour() == 12 && local.Minute() == 30 && local.Second() == 0 && local.Nanosecond() == 0
+	if old.FireAt > 0 && !catalogDefault {
+		gs.FireMode = "manual"
+	} else {
+		gs.FireAt = 0
+		gs.FireMode = "auto"
+	}
+	return s.SaveGlobalSettings(context.Background(), *gs)
 }

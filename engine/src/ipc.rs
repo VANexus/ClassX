@@ -1,5 +1,6 @@
 use crate::clock;
 use crate::executor;
+use crate::pool::{RawHttpConn, parse_http_target};
 use crate::types::{CalibrateRequest, ExecuteJobRequest, ExecutionEvent, HealthResponse};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -24,6 +25,7 @@ struct JobChannel {
 
 #[derive(Clone, Default)]
 pub struct AppState {
+    warm: Arc<Mutex<HashMap<String, (String, RawHttpConn)>>>,
     jobs: Arc<Mutex<HashMap<String, Arc<JobChannel>>>>,
 }
 
@@ -31,7 +33,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/calibrate", post(calibrate))
-        .route("/jobs/execute", post(execute_job))
+        .route("/v2/jobs/warm", post(warm_job))
+        .route("/v2/jobs/execute", post(execute_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
         .route("/events/{id}", get(job_events))
         .with_state(state)
@@ -54,6 +57,42 @@ async fn calibrate(
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
+#[derive(serde::Deserialize)]
+struct WarmRequest {
+    job_id: String,
+    base_url: String,
+}
+
+// Private IPC. No credentials or requests to the school are sent on these
+// sockets. A late opener can overlap its TCP handshake with eligibility checks.
+async fn warm_job(State(state): State<AppState>, Json(req): Json<WarmRequest>) -> StatusCode {
+    let Ok(target) = parse_http_target(&req.base_url) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let mut conn = RawHttpConn::new(target);
+    if !matches!(
+        tokio::time::timeout(Duration::from_millis(400), conn.warm_up()).await,
+        Ok(Ok(()))
+    ) {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    {
+        let mut map = state.warm.lock().unwrap();
+        if map.len() >= 128
+            || map.contains_key(&req.job_id)
+            || state.jobs.lock().unwrap().contains_key(&req.job_id)
+        {
+            return StatusCode::CONFLICT;
+        }
+        map.insert(req.job_id.clone(), (req.base_url, conn));
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        state.warm.lock().unwrap().remove(&req.job_id);
+    });
+    StatusCode::NO_CONTENT
+}
+
 async fn execute_job(
     State(state): State<AppState>,
     Json(req): Json<ExecuteJobRequest>,
@@ -68,16 +107,26 @@ async fn execute_job(
 
     {
         let mut guard = state.jobs.lock().unwrap();
+        if guard.contains_key(&req.job_id) {
+            return StatusCode::CONFLICT;
+        }
         guard.insert(req.job_id.clone(), chan.clone());
     }
 
+    let warm = state
+        .warm
+        .lock()
+        .unwrap()
+        .remove(&req.job_id)
+        .filter(|(url, _)| url == &req.base_url)
+        .map(|(_, conn)| conn);
     tokio::spawn(async move {
         let chan_emit = chan.clone();
-        executor::run_job(req, cancel, move |evt| {
+        executor::run_prepared(req, cancel, warm, move |evt| {
             if let Ok(mut hist) = chan_emit.history.lock() {
                 hist.push(evt.clone());
+                let _ = chan_emit.tx.send(evt);
             }
-            let _ = chan_emit.tx.send(evt);
         })
         .await;
     });
@@ -107,8 +156,10 @@ async fn job_events(
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let rx = chan.tx.subscribe();
-    let hist = chan.history.lock().unwrap().clone();
+    let (rx, hist) = {
+        let history = chan.history.lock().unwrap();
+        (chan.tx.subscribe(), history.clone())
+    };
     let hist_stream = stream::iter(hist.into_iter().map(|evt| {
         let data = serde_json::to_string(&evt).unwrap_or_else(|_| "{}".into());
         Ok::<Event, Infallible>(Event::default().data(data))

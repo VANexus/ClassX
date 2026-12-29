@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,14 +21,26 @@ import (
 )
 
 type Client struct {
-	BaseURL string
-	http    *http.Client
-	sf      singleflight.Group
+	BaseURL       string
+	http          *http.Client
+	sf            singleflight.Group
+	sessionChecks singleflight.Group
+
+	ocrPython  string
+	ocrTimeout time.Duration
 }
 
 func NewClient(baseURL string) *Client {
+	ocrTimeout := 6 * time.Second
+	if raw := os.Getenv("GDUFE_OCR_TIMEOUT_MS"); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 500 && ms <= 30000 {
+			ocrTimeout = time.Duration(ms) * time.Millisecond
+		}
+	}
 	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
+		BaseURL:    strings.TrimRight(baseURL, "/"),
+		ocrPython:  os.Getenv("GDUFE_OCR_PYTHON"),
+		ocrTimeout: ocrTimeout,
 		http: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
@@ -73,30 +86,6 @@ func (c *Client) FetchCaptcha(ctx context.Context) (tempSession string, img []by
 	return tempSession, img, contentType, nil
 }
 
-const DefaultBatchID = "2D46B2F1EB5343FF8D0F9BFA7BBD64AD"
-
-func (c *Client) EnterSelectionContext(ctx context.Context, cookie, batchID string) error {
-	if cookie == "" {
-		return errors.New("empty cookie")
-	}
-	if batchID == "" {
-		batchID = DefaultBatchID
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/xsxk/xsxk_index?jx0502zbid="+url.QueryEscape(batchID), nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Cookie", "JSESSIONID="+cookie)
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	return nil
-}
-
 func (c *Client) Login(ctx context.Context, tempSession, studentNo, password, captcha string) (string, error) {
 	form := url.Values{
 		"USERNAME":   {studentNo},
@@ -128,14 +117,16 @@ func (c *Client) Login(ctx context.Context, tempSession, studentNo, password, ca
 	}
 	loc := resp.Header.Get("Location")
 	if resp.StatusCode == http.StatusFound && strings.Contains(loc, "xsMain") {
-		_ = c.EnterSelectionContext(ctx, liveCookie, DefaultBatchID)
 		return liveCookie, nil
 	}
 	if strings.Contains(text, "验证码错误") {
 		return "", errors.New("验证码错误")
 	}
 	if strings.Contains(text, "用户名或密码错误") || strings.Contains(text, "密码错误") {
-		return "", errors.New("学号或密码错误")
+		return "", ErrCredentials
+	}
+	if strings.Contains(text, "锁定") || strings.Contains(text, "用户被禁用") || strings.Contains(text, "账号已禁用") || strings.Contains(text, "用户不存在") {
+		return "", ErrLoginBlocked
 	}
 	if ok, _ := c.CheckSession(ctx, liveCookie); ok {
 		return liveCookie, nil
@@ -174,26 +165,25 @@ func (c *Client) FetchStudentProfile(ctx context.Context, cookie string) (studen
 	return "", ""
 }
 
+var ErrCredentials = errors.New("学号或密码错误")
+var ErrLoginBlocked = errors.New("账号已锁定、禁用或不存在")
+
 func (c *Client) CheckSession(ctx context.Context, cookie string) (bool, string) {
-	if cookie == "" {
-		return false, "未配置 JSESSIONID"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/xsxkkc/checkXscj?jx0404id=202620272003075", nil)
-	if err != nil {
+	if err := c.verifySession(ctx, cookie); err != nil {
 		return false, err.Error()
-	}
-	req.Header.Set("Cookie", "JSESSIONID="+cookie)
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return false, err.Error()
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != http.StatusOK || strings.Contains(string(body), "登录") {
-		return false, "登录会话无效或已过期"
 	}
 	return true, "会话有效"
+}
+
+func (c *Client) verifySession(ctx context.Context, cookie string) error {
+	body, err := c.selectionGET(ctx, cookie, listPath, "/framework/xsMain.jsp", false)
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(body, "tbKxkc") && !strings.Contains(body, "xsxk_index") && !strings.Contains(body, "选课批次") && !(strings.Contains(body, "选课开始时间") && strings.Contains(body, "选课结束时间")) {
+		return errors.New("无法识别教务批次列表")
+	}
+	return nil
 }
 
 type listEndpoint struct {
@@ -213,17 +203,55 @@ var endpoints = []listEndpoint{
 type dataTablesResp struct {
 	ITotalRecords int `json:"iTotalRecords"`
 	AAData        []struct {
-		Kch      string      `json:"kch"`
-		Kcmc     string      `json:"kcmc"`
-		Skls     string      `json:"skls"`
-		Sksj     string      `json:"sksj"`
-		Skdd     string      `json:"skdd"`
-		Xxrs     any         `json:"xxrs"`
-		Syrs     any         `json:"syrs"`
-		Ctsm     string      `json:"ctsm"`
-		Jx0404id string      `json:"jx0404id"`
+		Kch      string `json:"kch"`
+		Kcmc     string `json:"kcmc"`
+		Skls     string `json:"skls"`
+		Sksj     string `json:"sksj"`
+		Skdd     string `json:"skdd"`
+		Xxrs     any    `json:"xxrs"`
+		Syrs     any    `json:"syrs"`
+		Ctsm     string `json:"ctsm"`
+		Jx0404id string `json:"jx0404id"`
+		Xqid     any    `json:"xqid"`
 		Xf       any    `json:"xf"`
+		Kcmbmc   string `json:"kcmbmc"`
+		Szkcflmc string `json:"szkcflmc"`
 	} `json:"aaData"`
+}
+
+// These are the xq options on the university's course search page. Unlisted
+// codes stay unknown, even if the room looks familiar.
+var campusNames = map[string]string{
+	"1": "广州校区",
+	"2": "佛山校区",
+	"3": "广东轻工职业技术学院",
+	"4": "东莞职业技术学院",
+	"5": "广东科学技术职业学院",
+	"6": "广东工贸职业技术学院",
+	"7": "广东食品药品职业学院",
+	"8": "广东水利电力职业技术学院",
+}
+
+// Different course lists send the same field as a number or a string.
+// Keep fractional credits and distinguish a missing value from zero.
+func catalogNumber(value any) string {
+	var n float64
+	switch v := value.(type) {
+	case float64:
+		n = v
+	case string:
+		var err error
+		n, err = strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return ""
+		}
+	default:
+		return ""
+	}
+	if n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+		return ""
+	}
+	return strconv.FormatFloat(n, 'f', -1, 64)
 }
 
 func anyToInt(v any) int {
@@ -240,6 +268,9 @@ func anyToInt(v any) int {
 
 func (c *Client) SyncCourses(ctx context.Context, userID, cookie string) ([]store.Course, error) {
 	v, err, _ := c.sf.Do(userID, func() (any, error) {
+		if _, err := c.enterSelectionContext(ctx, cookie, time.Now()); err != nil {
+			return nil, err
+		}
 		var all []store.Course
 		now := time.Now().UnixMilli()
 		for _, ep := range endpoints {
@@ -284,6 +315,10 @@ func (c *Client) SyncCourses(ctx context.Context, userID, cookie string) ([]stor
 						Teacher:      strings.TrimSuffix(row.Skls, ","),
 						ScheduleRaw:  row.Sksj,
 						Room:         row.Skdd,
+						Campus:       campusNames[catalogNumber(row.Xqid)],
+						Credits:      catalogNumber(row.Xf),
+						Module:       strings.TrimSpace(row.Kcmbmc),
+						CourseType:   strings.TrimSpace(row.Szkcflmc),
 						Capacity:     anyToInt(row.Xxrs),
 						Seats:        anyToInt(row.Syrs),
 						ConflictText: row.Ctsm,

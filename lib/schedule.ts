@@ -21,12 +21,7 @@ export const DAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "�
 
 export function parseScheduleSlots(raw: string): ParsedSlot[] {
   if (!raw) return [];
-  const norm = raw
-    .replaceAll("<br/>", "<br>")
-    .replaceAll("<br />", "<br>")
-    .replaceAll("＋", "<br>")
-    .replaceAll("+", "<br>");
-  const parts = norm.split("<br>");
+  const parts = raw.split(/<br\s*\/?>|[\n\r+＋;；]/i);
   const slots: ParsedSlot[] = [];
 
   for (const rawPart of parts) {
@@ -38,22 +33,20 @@ export function parseScheduleSlots(raw: string): ParsedSlot[] {
     const day = DAY_MAP[dayMatch[1]] ?? 0;
     if (day === 0) continue;
 
+    const wm = p.match(/(\d+(?:\s*[-~至]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-~至]\s*\d+)?)*)\s*([单双])?周(?:[（(]([单双])周?[）)])?/);
+    const parity = wm?.[2] || wm?.[3] || p.match(/([单双])周/)?.[1] || "";
+    const weeks = wm?.[1] ?? "1-20";
+    const weekLabel = weeks + parity + "周";
     let weekMask = 0;
-    let weekLabel = "1-20周";
-    const wm = p.match(/(\d+)(?:-(\d+))?(单|双)?周/);
-    if (wm) {
-      const start = Number(wm[1]);
-      const end = wm[2] ? Number(wm[2]) : start;
-      const parity = wm[3] ?? "";
-      weekLabel = wm[2] ? `${start}-${end}${parity}周` : `${start}${parity}周`;
-      for (let w = start; w <= end && w <= 30; w++) {
+    for (const range of weeks.split(/[,，、]/)) {
+      const [start, end = start] = range.split(/[-~至]/).map(Number);
+      for (let w = Math.max(1, start); w <= end && w <= 30; w++) {
         if (parity === "单" && w % 2 === 0) continue;
         if (parity === "双" && w % 2 === 1) continue;
         weekMask |= 1 << w;
       }
-    } else {
-      for (let w = 1; w <= 20; w++) weekMask |= 1 << w;
     }
+    if (!weekMask) continue;
 
     let startPeriod = 0;
     let endPeriod = 0;
@@ -68,7 +61,7 @@ export function parseScheduleSlots(raw: string): ParsedSlot[] {
         endPeriod = Number(sm[2]);
       }
     }
-    if (startPeriod <= 0 || endPeriod <= 0) continue;
+    if (startPeriod <= 0 || startPeriod > 12 || endPeriod < startPeriod) continue;
 
     slots.push({
       day,
@@ -91,4 +84,9 @@ export function slotsOverlap(a: ParsedSlot[], b: ParsedSlot[]): boolean {
     }
   }
   return false;
+}
+
+export type WeekView = "全部" | "单周" | "双周";
+export function visibleWeeks(mask: number, view: WeekView) {
+  return mask & (view === "单周" ? 0x2aaaaaaa : view === "双周" ? 0x55555555 : 0x7fffffff);
 }

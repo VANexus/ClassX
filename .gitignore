@@ -22,6 +22,7 @@ engine/target/
 .env
 .env.*
 !.env.example
+.ocr-venv/
 
 # OS / Editor
 .DS_Store

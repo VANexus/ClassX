@@ -17,99 +17,17 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Badge, Button, Surface } from "@cbr-maw/design-system";
-import { AlertTriangle, Clock, GripVertical, ShieldCheck, Trash2, Zap } from "lucide-react";
+import { useRef, useState } from "react";
+import {
+  AlertTriangle, ArrowRight, CalendarClock, Check, ChevronDown, ChevronUp,
+  GripVertical, Layers, Pencil, Trash2, X,
+} from "lucide-react";
 import type { ConflictPair, GlobalSettings } from "@/lib/types";
+import { campusTime, scheduleName, scheduleNote } from "@/lib/round";
 import type { VolunteerItem } from "./WeeklyTimetable";
+import styles from "./VolunteerWorkbench.module.css";
 
-function SortableCard({
-  item,
-  rank,
-  onRemove,
-  onGroupChange,
-}: {
-  item: VolunteerItem;
-  rank: number;
-  onRemove: (classId: string) => void;
-  onGroupChange: (classId: string, groupKey: string) => void;
-}) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: item.classId,
-  });
-
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-  };
-
-  return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      className={`group rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-sunken)] p-2.5 transition-shadow ${
-        isDragging ? "z-20 scale-[1.02] border-[var(--accent-ink)] shadow-lg" : "hover:border-[var(--text-tertiary)]/50"
-      }`}
-    >
-      <div className="flex items-start gap-2">
-        <button
-          type="button"
-          {...attributes}
-          {...listeners}
-          className="mt-0.5 cursor-grab touch-none rounded p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--surface-base)] hover:text-[var(--text-primary)] active:cursor-grabbing"
-          aria-label="拖拽排序"
-        >
-          <GripVertical className="h-4 w-4" />
-        </button>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge tone={rank === 1 ? "accent" : "neutral"}>
-              {rank === 1 ? "首选 #1" : `备选 #${rank}`}
-            </Badge>
-            <span className="truncate text-dense font-semibold">{item.courseName}</span>
-            <span className="text-meta text-[var(--text-tertiary)]">{item.teacher}</span>
-          </div>
-          <p className="mt-1 truncate text-[11px] text-[var(--text-secondary)]">
-            {item.scheduleRaw.replaceAll("<br>", " / ")}
-          </p>
-          <div className="mt-1.5 flex items-center gap-2">
-            <span className="text-[10px] text-[var(--text-tertiary)]">志愿组:</span>
-            <input
-              value={item.groupKey}
-              onChange={(e) => onGroupChange(item.classId, e.target.value)}
-              className="min-w-0 flex-1 rounded border border-[var(--border-subtle)] bg-[var(--surface-base)] px-1.5 py-0.5 text-[11px] outline-none focus:border-[var(--accent-ink)]"
-              placeholder="同组课程满员自动替补"
-            />
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => onRemove(item.classId)}
-          className="rounded p-1 text-[var(--text-tertiary)] transition-colors hover:bg-red-500/10 hover:text-[var(--danger-ink)]"
-          aria-label="移除课程"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    </div>
-  );
-}
-
-export function VolunteerWorkbench({
-  ticket,
-  setTicket,
-  conflicts,
-  settings,
-  jobName,
-  setJobName,
-  mode,
-  setMode,
-  watchIntervalMs,
-  setWatchIntervalMs,
-  busy,
-  onSave,
-}: {
+type Props = {
   ticket: VolunteerItem[];
   setTicket: React.Dispatch<React.SetStateAction<VolunteerItem[]>>;
   conflicts: ConflictPair[];
@@ -121,165 +39,207 @@ export function VolunteerWorkbench({
   watchIntervalMs: number;
   setWatchIntervalMs: (v: number) => void;
   busy: boolean;
-  onSave: (armNow: boolean) => void;
+  alreadySelected: boolean;
+  saveError: string;
+  clearError: () => void;
+  onSave: (armNow: boolean) => Promise<boolean>;
+  onTimetable: () => void;
+  onBrowse: () => void;
+};
+
+const groupName = (item: VolunteerItem) => item.groupKey.trim() || item.courseName;
+const timeText = (item: VolunteerItem) => item.scheduleRaw.replace(/<br\s*\/?>|[\r\n]+/gi, " / ") || "时间待定";
+
+function Choice({ item, rank, index, total, setTicket }: {
+  item: VolunteerItem;
+  rank: number;
+  index: number;
+  total: number;
+  setTicket: Props["setTicket"];
 }) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: item.classId });
+  const [editing, setEditing] = useState(false);
+  const move = (offset: number) => setTicket(items => arrayMove(items, index, index + offset));
+  const label = `${item.courseName} · ${item.teacher}`;
+  return (
+    <div ref={setNodeRef} className={styles.item} data-dragging={isDragging}
+      style={{ transform: CSS.Transform.toString(transform), transition }}>
+      <button type="button" {...attributes} {...listeners} className={styles.handle} aria-label={`拖动排序 · ${label}`}>
+        <GripVertical size={18} />
+      </button>
+      <div className={styles.content}>
+        <div className={styles.title}><span data-first={rank === 1}>{rank === 1 ? "首选" : `备选 ${rank-1}`}</span>
+          <strong>{item.courseName}</strong>
+        </div>
+        <p>{[item.teacher, item.campus, timeText(item)].filter(Boolean).join(" · ")}</p>
+        {editing ? <div className={styles.edit}>
+          <input className="field" aria-label={`志愿组 · ${label}`} value={item.groupKey} placeholder={item.courseName}
+            onChange={e => setTicket(items => items.map(it => it.classId === item.classId ? { ...it, groupKey: e.target.value } : it))}
+            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) setEditing(false); }} />
+          <button type="button" onClick={() => setEditing(false)}>完成</button>
+        </div> :
+        <button className={styles.group} type="button" onClick={() => setEditing(true)} aria-label={`编辑志愿组 · ${label}`}>
+          <Pencil size={12} /><span>分组 · {groupName(item)}</span>
+        </button>}
+      </div>
+      <div className={styles.moves}>
+        <button type="button" aria-label={`上移 · ${label}`} title="上移" onClick={() => move(-1)} disabled={index === 0}><ChevronUp size={17} /></button>
+        <button type="button" aria-label={`下移 · ${label}`} title="下移" onClick={() => move(1)} disabled={index === total-1}><ChevronDown size={17} /></button>
+        <button type="button" aria-label={`移除志愿 · ${label}`} title="移除志愿" onClick={() => setTicket(items => items.filter(it => it.classId !== item.classId))}><Trash2 size={16} /></button>
+      </div>
+    </div>
+  );
+}
+
+function Conflicts({ pairs }: { pairs: ConflictPair[] }) {
+  if (!pairs.length) return null;
+  return (
+    <div className={styles.conflicts}>
+      <strong><AlertTriangle size={15} />发现 {pairs.length} 处时间冲突</strong>
+      {pairs.map((pair, i) => <p key={i}>{pair.aName} 与 {pair.bName} · {pair.reason}</p>)}
+    </div>
+  );
+}
+
+export function VolunteerWorkbench({
+  ticket, setTicket, conflicts, settings, jobName, setJobName, mode, setMode, watchIntervalMs,
+  setWatchIntervalMs, busy, alreadySelected, saveError, clearError, onSave, onTimetable, onBrowse,
+}: Props) {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
-
-  const handleDragEnd = (event: DragEndEvent) => {
-    const { active, over } = event;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [checkedTime, setCheckedTime] = useState(0);
+  const [clearing, setClearing] = useState(false);
+  const handleDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
-    setTicket((items) => {
-      const oldIndex = items.findIndex((i) => i.classId === active.id);
-      const newIndex = items.findIndex((i) => i.classId === over.id);
-      return arrayMove(items, oldIndex, newIndex);
+    setTicket(items => {
+      const from = items.findIndex(i => i.classId === active.id);
+      const to = items.findIndex(i => i.classId === over.id);
+      return from < 0 || to < 0 ? items : arrayMove(items, from, to);
     });
   };
 
-  // Compute rank inside each groupKey
-  const rankMap = new Map<string, number>();
-  const itemRanks = ticket.map((item) => {
-    const r = (rankMap.get(item.groupKey) ?? 0) + 1;
-    rankMap.set(item.groupKey, r);
-    return r;
+  const ranks = new Map<string, number>();
+  const positions = ticket.map(item => {
+    const key = groupName(item);
+    const rank = (ranks.get(key) ?? 0) + 1;
+    ranks.set(key, rank);
+    return rank;
   });
 
-  const groupCount = new Set(ticket.map((t) => t.groupKey)).size;
+  const scheduled = mode === "scheduled";
+  const canSchedule = !!settings?.fireAt && settings.fireAt > checkedTime;
+  const invalidInterval = !scheduled && (!Number.isInteger(watchIntervalMs) || watchIntervalMs < 500);
+  const disabled = busy || !ticket.length || alreadySelected || invalidInterval;
+  const review = () => {
+    setCheckedTime(Date.now());
+    setClearing(false);
+    clearError();
+    dialog.current?.showModal();
+  };
+  const submit = async (activate: boolean) => {
+    if (disabled || (activate && scheduled && !canSchedule)) return;
+    if (await onSave(activate)) dialog.current?.close();
+  };
 
   return (
-    <Surface className="space-y-4">
-      <div className="flex items-center justify-between">
+    <div className={styles.root}>
+      <div className={styles.schedule}>
+        <CalendarClock size={22} />
         <div>
-          <h2 className="text-subtitle font-semibold">志愿组编排台</h2>
-          <p className="text-meta text-[var(--text-tertiary)]">
-            {groupCount} 个志愿组 · 共 {ticket.length} 个教学班 · 拖拽卡片调整优先级
-          </p>
-        </div>
-        {ticket.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setTicket([])}
-            className="text-meta text-[var(--text-tertiary)] hover:text-[var(--danger-ink)]"
-          >
-            清空
-          </button>
-        )}
-      </div>
-
-      {/* Unified Admin Fire Schedule Card */}
-      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-sunken)] p-3">
-        <div className="flex items-center gap-2 text-meta font-medium text-[var(--text-secondary)]">
-          <Clock className="h-3.5 w-3.5 text-[var(--accent-ink)]" />
-          管理员统一开抢时间
-        </div>
-        <p className="mt-1 font-mono-code text-body font-semibold tabular-nums">
-          {settings?.fireAt
-            ? new Date(settings.fireAt).toLocaleString("zh-CN", { hour12: false })
-            : "加载中..."}
-        </p>
-        <p className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
-          所有用户共享同一开抢时间，无需手动设置；管理员自动优先发射。
-        </p>
-      </div>
-
-      {/* Mode Switch & Name */}
-      <div className="space-y-2">
-        <input
-          value={jobName}
-          onChange={(e) => setJobName(e.target.value)}
-          className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-sunken)] px-3 py-1.5 text-dense outline-none focus:border-[var(--accent-ink)]"
-          placeholder="任务名称（如：期末核心课）"
-        />
-        <div className="grid grid-cols-2 gap-2">
-          <Button
-            variant={mode === "scheduled" ? "primary" : undefined}
-            onClick={() => setMode("scheduled")}
-          >
-            <span className="inline-flex items-center gap-1">
-              <Zap className="h-3.5 w-3.5" /> 定时开抢
-            </span>
-          </Button>
-          <Button
-            variant={mode === "watch" ? "primary" : undefined}
-            onClick={() => setMode("watch")}
-          >
-            余量捡漏
-          </Button>
-        </div>
-        {mode === "watch" && (
-          <label className="block text-meta text-[var(--text-secondary)]">
-            余量轮询间隔 (ms)
-            <input
-              type="number"
-              min={500}
-              value={watchIntervalMs}
-              onChange={(e) => setWatchIntervalMs(Number(e.target.value))}
-              className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-sunken)] px-2.5 py-1 font-mono-code text-dense"
-            />
-          </label>
-        )}
-      </div>
-
-      {/* Conflict Radar */}
-      {conflicts.length > 0 ? (
-        <div className="rounded-lg border border-[var(--warn-ink)]/60 bg-amber-500/10 p-2.5 text-meta text-[var(--warn-ink)]">
-          <div className="flex items-center gap-1.5 font-semibold">
-            <AlertTriangle className="h-3.5 w-3.5" />
-            检测到 {conflicts.length} 处跨组时间冲突
+          <div className={styles.scheduleLine}>
+            <span>{settings ? scheduleName(settings) : ""}开抢时间</span>
+            <strong>{settings ? campusTime(settings.fireAt) : "正在核对…"}</strong>
           </div>
-          <div className="mt-1 space-y-0.5 text-[11px]">
-            {conflicts.slice(0, 4).map((cp, i) => (
-              <div key={i}>
-                · {cp.aName} ⇄ {cp.bName}（{cp.reason}）
-              </div>
-            ))}
-          </div>
+          {settings && <p>{scheduleNote(settings)}</p>}
         </div>
-      ) : ticket.length > 0 ? (
-        <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-300">
-          <ShieldCheck className="h-3.5 w-3.5" /> 当前志愿单无时间冲突
-        </div>
-      ) : null}
+      </div>
 
-      {/* Drag and Drop List */}
-      {ticket.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-[var(--border-subtle)] p-6 text-center text-dense text-[var(--text-tertiary)]">
-          从左侧点击「加入志愿」开始编排，支持拖拽调整优先级
+      {!ticket.length ? (
+        <div className={styles.empty}>
+          <Layers size={33} strokeWidth={1.55} />
+          <h2>还没有加入志愿</h2>
+          <p>在课程列表点「加入志愿」。同一门课的不同教学班会自动排为备选。</p>
+          <button type="button" className={`btn primary ${styles.browse}`} onClick={onBrowse}>去找课</button>
+          <button type="button" className={styles.link} onClick={onTimetable}>查看已选课表 <ArrowRight size={15} /></button>
         </div>
       ) : (
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-          <SortableContext
-            items={ticket.map((t) => t.classId)}
-            strategy={verticalListSortingStrategy}
-          >
-            <div className="max-h-[380px] space-y-2 overflow-y-auto pr-1">
-              {ticket.map((item, idx) => (
-                <SortableCard
-                  key={item.classId}
-                  item={item}
-                  rank={itemRanks[idx]}
-                  onRemove={(id) => setTicket((prev) => prev.filter((it) => it.classId !== id))}
-                  onGroupChange={(id, groupKey) =>
-                    setTicket((prev) => prev.map((it) => (it.classId === id ? { ...it, groupKey } : it)))
-                  }
-                />
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
+        <>
+          <div className={styles.heading}>
+            <h2>{ranks.size} 个志愿组 · {ticket.length} 个教学班</h2>
+            {clearing ? <div>
+              <button type="button" onClick={() => setClearing(false)}>取消</button>
+              <button type="button" onClick={() => { setTicket([]); setClearing(false); }}>确认清空</button>
+            </div> : <button type="button" onClick={() => setClearing(true)}>清空</button>}
+          </div>
+          <p className={styles.hint}>拖动或用箭头调整顺序。同组按顺序选一门，不同组独立执行。</p>
+          <DndContext id="course-preferences" sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+            <SortableContext items={ticket.map(t => t.classId)} strategy={verticalListSortingStrategy}>
+              <div className={styles.items}>
+                {ticket.map((item, index) => <Choice key={item.classId} item={item} index={index}
+                  rank={positions[index]} total={ticket.length} setTicket={setTicket} />)}
+              </div>
+            </SortableContext>
+          </DndContext>
+          <Conflicts pairs={conflicts} />
+          {!conflicts.length && <p className={styles.safe}><Check size={15} />已识别的时段未发现冲突</p>}
+          <button type="button" className={`btn primary ${styles.review}`} disabled={busy || alreadySelected} onClick={review}>
+            核对任务 <ArrowRight size={16} />
+          </button>
+        </>
       )}
 
-      {/* Actions */}
-      <div className="flex flex-col gap-2 pt-1">
-        <Button variant="primary" disabled={busy || ticket.length === 0} onClick={() => onSave(true)}>
-          锁定志愿并武装开抢
-        </Button>
-        <Button disabled={busy || ticket.length === 0} onClick={() => onSave(false)}>
-          仅存为草稿
-        </Button>
-      </div>
-    </Surface>
+      <dialog ref={dialog} aria-labelledby="review-title" className={styles.dialog}
+        onCancel={e => { if (busy) e.preventDefault(); }}>
+        <div className={styles.reviewHead}>
+          <h2 id="review-title">核对选课任务</h2>
+          <button type="button" aria-label="返回修改志愿" onClick={() => dialog.current?.close()} disabled={busy}><X size={19} /></button>
+        </div>
+        <div className={styles.body}>
+          <label>任务名称
+            <input className="field" value={jobName} placeholder="本轮选课志愿" onChange={e => setJobName(e.target.value)} disabled={busy} />
+          </label>
+          <div className="segmented" role="group" aria-label="执行方式">
+            <button type="button" data-active={scheduled} aria-pressed={scheduled} disabled={busy}
+              onClick={() => {setMode("scheduled");clearError();}}>定时开抢</button>
+            <button type="button" data-active={!scheduled} aria-pressed={!scheduled} disabled={busy}
+              onClick={() => {setMode("watch");clearError();}}>余量捡漏</button>
+          </div>
+          {scheduled ? <p>
+            {canSchedule ? `${scheduleName(settings!)} · 北京时间 ${campusTime(settings!.fireAt)} 自动提交。`
+              : settings?.fireAt ? "开抢时间已过，当前只能保存草稿。" : "开抢时间待定。先保存草稿，公布后到任务中心启用。"}
+          </p> : <>
+            <label>检查间隔（毫秒）
+              <input type="number" className="field" min={500} step={1} value={watchIntervalMs || ""} onChange={e => setWatchIntervalMs(Number(e.target.value))} disabled={busy} />
+            </label>
+            <p>{invalidInterval ? "请输入不小于 500 的整数。" : "启用后开始检查余量，有名额时自动尝试选课。"}</p>
+          </>}
+          <div>
+            <h3>{ranks.size} 个志愿组 · {ticket.length} 个教学班</h3>
+            <ol className={styles.summary}>
+              {ticket.map((item,i) => <li key={item.classId}>
+                <strong>{item.courseName} · {item.teacher}</strong>
+                <span>{groupName(item)}组 · {positions[i] === 1 ? "首选" : `备选 ${positions[i]-1}`} · {timeText(item)}</span>
+                <span>{item.campus || "校区未标明"} · 教学班 {item.classId}</span>
+              </li>)}
+            </ol>
+          </div>
+          <Conflicts pairs={conflicts} />
+          {alreadySelected && <div className="notice error" role="alert">志愿中已有教务选中的教学班，请返回移除。</div>}
+          {saveError && <div role="alert" className="notice error">{saveError}</div>}
+        </div>
+        <div className={styles.actions}>
+          <button type="button" className="btn" onClick={() => dialog.current?.close()} disabled={busy}>返回修改</button>
+          <button type="button" className={scheduled && !canSchedule ? "btn primary" : "btn"} disabled={disabled} onClick={() => submit(false)}>
+            保存草稿
+          </button>
+          {(!scheduled || canSchedule) && <button type="button" className="btn primary" disabled={disabled} onClick={() => submit(true)}>
+            {scheduled ? "确认并启用" : "开始捡漏"}
+          </button>}
+        </div>
+      </dialog>
+    </div>
   );
 }

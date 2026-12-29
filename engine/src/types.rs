@@ -20,11 +20,14 @@ pub struct CalibrationResult {
     pub samples: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ExecuteJobRequest {
+    #[serde(default)]
+    pub require_calibration: bool,
     pub job_id: String,
     pub base_url: String,
     pub jsessionid: String,
+    pub batch_id: String,
     pub fire_at_unix_ms: i64,
     #[serde(default)]
     pub lead_ms: i64,
@@ -64,6 +67,7 @@ pub struct TargetCandidate {
     pub target_id: String,
     pub class_id: String,
     pub endpoint: String,
+    pub cxxdlx: u8,
     pub name: String,
 }
 
@@ -75,6 +79,14 @@ pub enum Outcome {
     Full,
     AuthExpired,
     RateLimited,
+    Duplicate,
+    CreditLimit,
+    Passed,
+    Conflict,
+    NotEligible,
+    Closed,
+    Busy,
+    InvalidResponse,
     ConflictOrError,
     TransportError,
 }
@@ -82,6 +94,10 @@ pub enum Outcome {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExecutionEvent {
+    ClockUnavailable {
+        job_id: String,
+        at_unix_ms: i64,
+    },
     ClockSample {
         job_id: String,
         server_offset_ms: f64,

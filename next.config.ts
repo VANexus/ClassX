@@ -3,6 +3,7 @@ import path from "node:path";
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  basePath: process.env.NEXT_PUBLIC_BASE_PATH ?? "",
   cacheComponents: true,
   partialPrefetching: true,
   async rewrites() {

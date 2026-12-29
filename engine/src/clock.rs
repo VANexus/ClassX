@@ -12,17 +12,18 @@ pub enum ClockError {
     InvalidUrl(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("no valid samples collected")]
+    #[error("未观察到可靠的教务 HTTP Date 跳秒，请稍后重试")]
     NoSamples,
+    #[error("教务与主机时差超过 30 秒，请检查主机 NTP 同步状态")]
+    ExcessiveSkew,
+    #[error("教务时差较大且未通过连续两次跳秒校验，请检查主机 NTP 同步状态")]
+    UnstableSkew,
 }
 
 pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationResult, ClockError> {
     let parsed = parse_http_target(target_url).map_err(ClockError::InvalidUrl)?;
-    let n = if samples >= 8 {
-        samples.max(22).min(32)
-    } else {
-        samples.clamp(1, 32)
-    };
+    // At 50 ms spacing, shorter runs need not observe even one Date edge.
+    let n = samples.clamp(22, 32);
 
     let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
     let _ = stream.set_nodelay(true);
@@ -38,12 +39,15 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
     );
 
     let mut rtts_us = Vec::with_capacity(n);
-    let mut mid_offsets_ms = Vec::with_capacity(n);
+
     let mut edge_offsets_ms = Vec::new();
     let mut prev_sample: Option<(i64, f64)> = None;
     let mut buf = vec![0u8; 4096];
 
-    for i in 0..n {
+    // A larger correction needs two consistent, consecutive second boundaries.
+    // Stay within the 40 s scheduling handoff window even for a fast server.
+    let mut verify_skew = false;
+    for i in 0..n + 22 {
         let mut attempt_ok = false;
         for _retry in 0..2 {
             let t0_wall = chrono::Utc::now().timestamp_micros() as f64 / 1000.0;
@@ -58,9 +62,12 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
             let mut closed_early = false;
             let mut header_end = 0usize;
             loop {
-                let read_n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf[total..]))
-                    .await
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "clock probe timeout"))??;
+                let read_n =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf[total..]))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "clock probe timeout")
+                        })??;
                 if read_n == 0 {
                     closed_early = true;
                     break;
@@ -84,30 +91,44 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
             let rtt = t0.elapsed();
             let t1_wall = chrono::Utc::now().timestamp_micros() as f64 / 1000.0;
             let rtt_us = rtt.as_micros() as u64;
-            rtts_us.push(rtt_us);
 
             let headers = String::from_utf8_lossy(&buf[..header_end]);
-            if let Some(date_str) = extract_header(&headers, "date")
+            let status = headers.split_ascii_whitespace().nth(1);
+            if matches!(
+                status,
+                Some("200" | "204" | "301" | "302" | "303" | "307" | "308")
+            ) && extract_header(&headers, "age").is_none_or(|age| age == "0")
+                && let Some(date_str) = extract_header(&headers, "date")
                 && let Ok(dt) = DateTime::parse_from_rfc2822(date_str)
+                && rtt_us <= 250_000
+                && (t1_wall - t0_wall - rtt_us as f64 / 1000.0).abs() < 10.0
             {
                 let server_sec = dt.timestamp();
-                let server_ms = (server_sec * 1000) as f64;
                 let local_mid_ms = (t0_wall + t1_wall) / 2.0;
-                // Unbiased midpoint fallback for HTTP Date 1-second truncation
-                mid_offsets_ms.push(server_ms + 500.0 - local_mid_ms);
-                // Second-boundary edge detection (Christian's algorithm ±25ms)
-                if let Some((prev_sec, prev_mid)) = prev_sample
-                    && server_sec == prev_sec + 1
-                {
-                    let edge_local_ms = (prev_mid + local_mid_ms) / 2.0;
-                    edge_offsets_ms.push(server_ms - edge_local_ms);
+                rtts_us.push(rtt_us);
+                if let Some((prev_sec, prev_mid)) = prev_sample {
+                    if server_sec < prev_sec || server_sec > prev_sec + 1 {
+                        return Err(ClockError::NoSamples);
+                    }
+                    if server_sec == prev_sec + 1
+                        && (0.0..=200.0).contains(&(local_mid_ms - prev_mid))
+                    {
+                        let offset = server_sec as f64 * 1000.0 - (prev_mid + local_mid_ms) / 2.0;
+                        if offset.abs() > 30_000.0 {
+                            return Err(ClockError::ExcessiveSkew);
+                        }
+                        verify_skew |= offset.abs() > 5_000.0;
+                        edge_offsets_ms.push(offset);
+                    }
                 }
                 prev_sample = Some((server_sec, local_mid_ms));
+            } else {
+                prev_sample = None;
             }
             if let Some(conn) = extract_header(&headers, "connection")
                 && conn.eq_ignore_ascii_case("close")
             {
-                if i + 1 < n {
+                if i + 1 < n || verify_skew {
                     stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
                     let _ = stream.set_nodelay(true);
                 }
@@ -119,12 +140,13 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
             continue;
         }
 
-        if i + 1 < n {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        if i + 1 >= n && (!verify_skew || edge_offsets_ms.len() >= 2) {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    if rtts_us.is_empty() {
+    if edge_offsets_ms.is_empty() {
         return Err(ClockError::NoSamples);
     }
 
@@ -134,15 +156,14 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
     let p99 = rtts_us[p99_idx.saturating_sub(1).min(rtts_us.len() - 1)];
     let jitter = rtts_us[rtts_us.len() - 1].saturating_sub(rtts_us[0]);
 
-    let server_offset_ms = if !edge_offsets_ms.is_empty() {
-        edge_offsets_ms.sort_by(|a, b| a.total_cmp(b));
-        edge_offsets_ms[edge_offsets_ms.len() / 2]
-    } else if !mid_offsets_ms.is_empty() {
-        mid_offsets_ms.sort_by(|a, b| a.total_cmp(b));
-        mid_offsets_ms[mid_offsets_ms.len() / 2]
-    } else {
-        0.0
-    };
+    edge_offsets_ms.sort_by(|a, b| a.total_cmp(b));
+    if verify_skew
+        && (edge_offsets_ms.len() < 2
+            || edge_offsets_ms[edge_offsets_ms.len() - 1] - edge_offsets_ms[0] > 100.0)
+    {
+        return Err(ClockError::UnstableSkew);
+    }
+    let server_offset_ms = edge_offsets_ms[edge_offsets_ms.len() / 2];
 
     Ok(CalibrationResult {
         server_offset_ms,

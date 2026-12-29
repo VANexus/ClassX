@@ -1,82 +1,40 @@
 use crate::clock;
 use crate::pool::{RawHttpConn, bake_request, parse_http_target};
+pub use crate::reply::classify_response;
 use crate::types::{ExecuteJobRequest, ExecutionEvent, Outcome, now_unix_ms};
-use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Deserialize)]
-struct JwxtJson {
-    #[serde(default)]
-    success: bool,
-    #[serde(default)]
-    message: String,
-}
-
-pub fn classify_response(status_code: u16, body: &str) -> (bool, Outcome, String) {
-    let trimmed = body.trim();
-    if status_code == 403 || status_code == 429 || trimmed.contains("频繁") || trimmed.contains("限流") {
-        return (false, Outcome::RateLimited, trimmed.to_string());
-    }
-    if status_code == 302 || trimmed.contains("登录") {
-        return (false, Outcome::AuthExpired, "登录会话失效".to_string());
-    }
-    if let Ok(parsed) = serde_json::from_str::<JwxtJson>(trimmed) {
-        if parsed.success {
-            let msg = if parsed.message.is_empty() {
-                "提交成功".to_string()
-            } else {
-                parsed.message
-            };
-            return (true, Outcome::Filled, msg);
-        }
-        let msg = if parsed.message.is_empty() {
-            trimmed.to_string()
-        } else {
-            parsed.message
-        };
-        if msg.contains("已选") {
-            return (true, Outcome::Filled, msg);
-        }
-        if msg.contains("未到")
-            || msg.contains("未开放")
-            || msg.contains("非选课时间")
-            || msg.contains("不在选课时间")
-        {
-            return (false, Outcome::NotOpenYet, msg);
-        }
-        if msg.contains("满") || msg.contains("人数") {
-            return (false, Outcome::Full, msg);
-        }
-        return (false, Outcome::ConflictOrError, msg);
-    }
-
-    if trimmed.contains("已选") {
-        return (true, Outcome::Filled, trimmed.to_string());
-    }
-    if trimmed.contains("未到") || trimmed.contains("未开放") || trimmed.contains("非选课时间") {
-        return (false, Outcome::NotOpenYet, trimmed.to_string());
-    }
-    if trimmed.contains("满") || trimmed.contains("人数") {
-        return (false, Outcome::Full, trimmed.to_string());
-    }
-    (false, Outcome::ConflictOrError, trimmed.to_string())
-}
-
 pub async fn run_job<F>(req: ExecuteJobRequest, cancel: CancellationToken, emit: F)
 where
+    F: Fn(ExecutionEvent) + Send + Sync + 'static,
+{
+    run_prepared(req, cancel, None, emit).await
+}
+
+pub(crate) async fn run_prepared<F>(
+    req: ExecuteJobRequest,
+    cancel: CancellationToken,
+    mut warm: Option<RawHttpConn>,
+    emit: F,
+) where
     F: Fn(ExecutionEvent) + Send + Sync + 'static,
 {
     let emit = Arc::new(emit);
     let target = match parse_http_target(&req.base_url) {
         Ok(t) => t,
-        Err(e) => {
+        Err(_) => {
+            emit(ExecutionEvent::CircuitTripped {
+                job_id: req.job_id.clone(),
+                reason: "不支持的教务地址".into(),
+                at_unix_ms: now_unix_ms(),
+            });
             emit(ExecutionEvent::JobFinished {
                 job_id: req.job_id,
-                status: format!("failed: {e}"),
+                status: "failed".into(),
                 at_unix_ms: now_unix_ms(),
             });
             return;
@@ -87,8 +45,13 @@ where
     let mut rtt_p50_us = req.rtt_p50_us;
 
     let remaining_ms = req.fire_at_unix_ms - now_unix_ms();
-    if remaining_ms > 3000 {
-        if let Ok(cal) = clock::calibrate(&req.base_url, 6).await {
+    if !req.require_calibration && remaining_ms > 4000 && req.rtt_p50_us == 0 {
+        if let Ok(Ok(cal)) = tokio::time::timeout(
+            Duration::from_millis(3500),
+            clock::calibrate(&req.base_url, 22),
+        )
+        .await
+        {
             server_offset_ms = cal.server_offset_ms;
             rtt_p50_us = cal.rtt_p50_us;
             emit(ExecutionEvent::ClockSample {
@@ -101,18 +64,65 @@ where
             });
         }
     }
-
-    let total_candidates: usize = req.groups.iter().map(|g| g.candidates.len()).sum();
-    emit(ExecutionEvent::WarmupReady {
-        job_id: req.job_id.clone(),
-        groups: req.groups.len(),
-        candidates: total_candidates,
-        at_unix_ms: now_unix_ms(),
-    });
+    if (req.require_calibration || remaining_ms > 0)
+        && (rtt_p50_us == 0
+            || rtt_p50_us > 250_000
+            || !server_offset_ms.is_finite()
+            || server_offset_ms.abs() > 30_000.0)
+    {
+        emit(ExecutionEvent::ClockUnavailable {
+            job_id: req.job_id.clone(),
+            at_unix_ms: now_unix_ms(),
+        });
+        emit(ExecutionEvent::JobFinished {
+            job_id: req.job_id,
+            status: "failed".into(),
+            at_unix_ms: now_unix_ms(),
+        });
+        return;
+    }
 
     // Precise fire timing with lead compensation + spin-wait
     let adjust_ms = server_offset_ms + (rtt_p50_us as f64 / 2000.0) + req.lead_ms as f64;
     let target_unix_ms = (req.fire_at_unix_ms as f64 - adjust_ms).round() as i64;
+    // Connect shortly before the deadline. Don't send application bytes
+    // until the compensated fire instant. A failed warm-up is not a POST.
+    let before = target_unix_ms - now_unix_ms();
+    if before > 500 {
+        tokio::select! {
+            _=cancel.cancelled()=>{emit(ExecutionEvent::JobFinished{job_id:req.job_id,status:"cancelled".into(),at_unix_ms:now_unix_ms()});return;}
+            _=tokio::time::sleep(Duration::from_millis((before-500) as u64))=>{}
+        }
+    }
+    let count = req.groups.len().min(req.max_concurrent_groups.clamp(1, 8));
+    let mut ready = Vec::new();
+    if let Some(conn) = warm.take() {
+        ready.push(conn);
+    }
+    let budget = (target_unix_ms - now_unix_ms() - 10).clamp(0, 450) as u64;
+    if budget > 0 && ready.len() < count {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in ready.len()..count {
+            let mut conn = RawHttpConn::new(target.clone());
+            connections.spawn(async move { conn.warm_up().await.ok().map(|_| conn) });
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(budget), async {
+            while let Some(value) = connections.join_next().await {
+                if let Ok(Some(conn)) = value {
+                    ready.push(conn)
+                }
+            }
+        })
+        .await;
+    }
+    if !ready.is_empty() {
+        emit(ExecutionEvent::WarmupReady {
+            job_id: req.job_id.clone(),
+            groups: ready.len(),
+            candidates: req.groups.iter().map(|g| g.candidates.len()).sum(),
+            at_unix_ms: now_unix_ms(),
+        });
+    }
     let wait_ms = target_unix_ms - now_unix_ms();
     if wait_ms > 0 {
         let fire_instant = Instant::now() + Duration::from_millis(wait_ms as u64);
@@ -143,7 +153,7 @@ where
     }
 
     let circuit_open = Arc::new(AtomicBool::new(false));
-    let transport_errors = Arc::new(AtomicUsize::new(0));
+
     let completed_groups = Arc::new(AtomicUsize::new(0));
     let sem = Arc::new(Semaphore::new(req.max_concurrent_groups.clamp(1, 8)));
 
@@ -156,23 +166,38 @@ where
         let emit = emit.clone();
         let cancel = cancel.clone();
         let circuit_open = circuit_open.clone();
-        let transport_errors = transport_errors.clone();
+        let batch_id = req.batch_id.clone();
         let completed_groups = completed_groups.clone();
         let wave_interval = Duration::from_millis(req.wave_interval_ms.max(10));
         let max_waves = req.max_waves.clamp(1, 50);
 
+        let prepared = ready.pop();
         handles.push(tokio::spawn(async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
-            let mut conn = RawHttpConn::new(target.clone());
-            let _ = conn.warm_up().await;
+            let mut conn = prepared.unwrap_or_else(|| RawHttpConn::new(target.clone()));
 
             for cand in group.candidates {
                 if cancel.is_cancelled() || circuit_open.load(Ordering::Acquire) {
                     return;
                 }
-                let frame = bake_request(&target, &cand.endpoint, &cand.class_id, &jsessionid);
+                let Ok(frame) = bake_request(
+                    &target,
+                    &cand.endpoint,
+                    &cand.class_id,
+                    &jsessionid,
+                    &batch_id,
+                    cand.cxxdlx,
+                ) else {
+                    circuit_open.store(true, Ordering::Release);
+                    emit(ExecutionEvent::CircuitTripped {
+                        job_id: job_id.clone(),
+                        reason: "提交参数无效".into(),
+                        at_unix_ms: now_unix_ms(),
+                    });
+                    return;
+                };
                 let mut advance_to_next_candidate = false;
 
                 for wave in 1..=max_waves {
@@ -191,7 +216,7 @@ where
                     match conn.send_baked(&frame).await {
                         Ok(resp) => {
                             let latency_us = t0.elapsed().as_micros() as u64;
-                            transport_errors.store(0, Ordering::Release);
+
                             let (success, outcome, message) =
                                 classify_response(resp.status_code, &resp.body);
 
@@ -247,9 +272,9 @@ where
                                 }
                             }
                         }
-                        Err(e) => {
+                        Err(_) => {
                             let latency_us = t0.elapsed().as_micros() as u64;
-                            let errs = transport_errors.fetch_add(1, Ordering::AcqRel) + 1;
+
                             emit(ExecutionEvent::AttemptResult {
                                 job_id: job_id.clone(),
                                 group_key: group.group_key.clone(),
@@ -259,21 +284,12 @@ where
                                 status_code: 0,
                                 success: false,
                                 outcome: Outcome::TransportError,
-                                message: e.to_string(),
+                                message: "网络异常，提交结果未知，请核对已选课表".into(),
                                 latency_us,
                                 at_unix_ms: now_unix_ms(),
                             });
-                            if errs >= 3 && !circuit_open.swap(true, Ordering::AcqRel) {
-                                emit(ExecutionEvent::CircuitTripped {
-                                    job_id: job_id.clone(),
-                                    reason: format!("consecutive transport errors: {errs}"),
-                                    at_unix_ms: now_unix_ms(),
-                                });
-                                return;
-                            }
-                            if wave < max_waves {
-                                tokio::time::sleep(wave_interval).await;
-                            }
+                            // A POST may have committed before the connection dropped.
+                            return;
                         }
                     }
                 }

@@ -18,3 +18,13 @@ func TestDetectConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestTimetableWeeks(t *testing.T) {
+	slots := ParseSlots("6,8,11,13周 星期二 7-8节\n1-16周(单) 星期四 5-6节<BR />1-16双周 星期四 5-6节")
+	if len(slots) != 3 || slots[0].WeekMask != 1<<6|1<<8|1<<11|1<<13 || slots[1].WeekMask&slots[2].WeekMask != 0 {
+		t.Fatalf("week parsing: %+v", slots)
+	}
+	if slotsConflict(slots, ParseSlots("7周 星期二 7-8节")) != "" || slotsConflict(slots, ParseSlots("8周 星期二 8-9节")) == "" {
+		t.Fatal("incorrect irregular week overlap")
+	}
+}

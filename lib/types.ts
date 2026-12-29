@@ -24,6 +24,10 @@ export type Course = {
   teacher: string;
   scheduleRaw: string;
   room: string;
+  campus?: string;
+  credits?: string;
+  module?: string;
+  courseType?: string;
   capacity: number;
   seats: number;
   conflictText: string;
@@ -54,6 +58,7 @@ export type JobTarget = {
 };
 
 export type Job = {
+  personalRound?: number;
   id: string;
   name: string;
   mode: "scheduled" | "watch";
@@ -98,7 +103,23 @@ export type TelemetryEvent = {
   payload?: Record<string, unknown>;
 };
 
+export type JobEvent = {
+  id: number;
+  jobId: string;
+  runId: string;
+  source: "scheduled" | "manual" | "watch";
+  stage: string;
+  detail: string;
+  atMs: number;
+  elapsedUs: number;
+};
+
 export type GlobalSettings = {
+  roundNumber: number;
+  autoNext: boolean;
+  fireMode: "auto" | "manual";
+  roundCheckedAt: number;
+  roundSyncError?: string;
   fireAt: number;
   leadMs: number;
   waveIntervalMs: number;
@@ -106,3 +127,6 @@ export type GlobalSettings = {
   maxConcurrentGroups: number;
   catalogSyncedAt: number;
 };
+
+export type EnrolledCourse = Pick<Course, "classId" | "courseCode" | "courseName" | "teacher" | "room" | "scheduleRaw">;
+export type PersonalTimetable = { courses: EnrolledCourse[]; syncedAt: number };

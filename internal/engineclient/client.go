@@ -5,17 +5,27 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 type Client struct {
-	sockPath string
-	http     *http.Client
+	sockPath     string
+	http         *http.Client
+	calibrations singleflight.Group
+	clockMu      sync.Mutex
+	clockTarget  string
+	clockAt      time.Time
+	clock        CalibrationResult
 }
 
 func New(sockPath string) *Client {
@@ -50,6 +60,7 @@ type CalibrationResult struct {
 }
 
 type TargetCandidate struct {
+	Cxxdlx   int    `json:"cxxdlx"`
 	TargetID string `json:"target_id"`
 	ClassID  string `json:"class_id"`
 	Endpoint string `json:"endpoint"`
@@ -62,6 +73,8 @@ type TargetGroup struct {
 }
 
 type ExecuteJobRequest struct {
+	RequireCalibration  bool          `json:"require_calibration"`
+	BatchID             string        `json:"batch_id"`
 	JobID               string        `json:"job_id"`
 	BaseURL             string        `json:"base_url"`
 	JSESSIONID          string        `json:"jsessionid"`
@@ -119,6 +132,8 @@ func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
 }
 
 func (c *Client) Calibrate(ctx context.Context, targetURL string, samples int) (*CalibrationResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	payload, _ := json.Marshal(map[string]any{
 		"target_url": targetURL,
 		"samples":    samples,
@@ -141,15 +156,80 @@ func (c *Client) Calibrate(ctx context.Context, targetURL string, samples int) (
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
+	if !out.usable() {
+		return nil, errors.New("校时样本不可靠")
+	}
+	c.clockMu.Lock()
+	c.clockTarget, c.clockAt, c.clock = targetURL, time.Now(), out
+	c.clockMu.Unlock()
 	return &out, nil
 }
 
+func (c *Client) recentClock(target string) CalibrationResult {
+	c.clockMu.Lock()
+	defer c.clockMu.Unlock()
+	if target == c.clockTarget && time.Since(c.clockAt) < 30*time.Second {
+		return c.clock
+	}
+	return CalibrationResult{}
+}
+
+func (m CalibrationResult) Offset() time.Duration {
+	return time.Duration(m.ServerOffsetMs * float64(time.Millisecond))
+}
+
+func (c *Client) ClockOffset(target string) time.Duration {
+	return c.recentClock(target).Offset()
+}
+
+func (m CalibrationResult) usable() bool {
+	return m.Samples >= 2 && m.RTTP50Us > 0 && m.RTTP99Us >= m.RTTP50Us && m.RTTP99Us <= 250000 && math.Abs(m.ServerOffsetMs) <= 30000
+}
+
+// FreshClock coalesces jobs for the same school. A zero offset is a valid
+// result only when it came from a successful, recent measurement.
+func (c *Client) FreshClock(ctx context.Context, target string) (CalibrationResult, error) {
+	result := c.calibrations.DoChan(target, func() (any, error) {
+		if recent := c.recentClock(target); recent.usable() {
+			return recent, nil
+		}
+		// One cancelled job must not cancel calibration for other users.
+		probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 17*time.Second)
+		defer cancel()
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-probe.Done():
+					return nil, probe.Err()
+				case <-time.After(time.Duration(attempt) * 350 * time.Millisecond):
+				}
+			}
+			if m, err := c.Calibrate(probe, target, 22); err == nil {
+				return *m, nil
+			}
+		}
+		return nil, errors.New("教务校时连续三次失败，定时任务未提交")
+	})
+	select {
+	case <-ctx.Done():
+		return CalibrationResult{}, ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return CalibrationResult{}, r.Err
+		}
+		return r.Val.(CalibrationResult), nil
+	}
+}
+
 func (c *Client) ExecuteJob(ctx context.Context, job ExecuteJobRequest) error {
+	if job.RequireCalibration && (job.RTTP50Us == 0 || job.RTTP50Us > 250000 || math.Abs(job.ServerOffsetMs) > 30000) {
+		return errors.New("缺少可靠教务校时结果，定时任务未提交")
+	}
 	payload, err := json.Marshal(job)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/jobs/execute", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/v2/jobs/execute", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -160,8 +240,7 @@ func (c *Client) ExecuteJob(ctx context.Context, job ExecuteJobRequest) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("execute failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return fmt.Errorf("engine rejected submission (HTTP %d)", resp.StatusCode)
 	}
 	return nil
 }
@@ -215,4 +294,26 @@ func (c *Client) StreamEvents(ctx context.Context, jobID string, onEvent func(Ex
 		}
 	}
 	return scanner.Err()
+}
+
+// Warm starts a connection only. Selection parameters and credentials are
+// handed to the engine separately, after all required checks.
+func (c *Client) Warm(ctx context.Context, jobID, base string) error {
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	data, _ := json.Marshal(map[string]string{"job_id": jobID, "base_url": base})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/v2/jobs/warm", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 204 {
+		return errors.New("连接预热未完成")
+	}
+	return nil
 }

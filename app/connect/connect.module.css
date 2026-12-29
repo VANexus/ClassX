@@ -1,0 +1,160 @@
+.main:global(.workspace) { max-width: 1000px; }
+
+.connection {
+  display: grid;
+  grid-template-columns: minmax(0, 44fr) minmax(0, 56fr);
+  overflow: hidden;
+}
+
+.loading { padding: 48px 16px; text-align: center; color: var(--text-secondary); }
+.error { margin: 0 0 16px; }
+.status, .credentials { min-width: 0; padding: 36px 40px; }
+.status {
+  background: color-mix(in srgb, var(--surface-sunken) 48%, transparent);
+  border-inline-end: 1px solid var(--border-subtle);
+}
+
+.connection h2 {
+  font-size: 21px;
+  line-height: 1.4;
+  font-weight: 650;
+  letter-spacing: -.025em;
+}
+
+.summary {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+}
+
+.summary > svg { flex: none; color: var(--text-secondary); }
+.summary[data-state="active"] > svg { color: var(--ok-ink); }
+.summary[data-state="expired"] > svg { color: var(--danger-ink); }
+
+.summary p, .privacy, .hint, .lastError {
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.summary p { margin-top: 3px; }
+.lastError { color: var(--danger-ink); margin: 0 0 18px; }
+.status :global(.notice), .fields :global(.notice) { margin-top: 16px; }
+
+.status dl {
+  margin: 27px 0;
+  padding-block: 20px;
+  display: grid;
+  gap: 15px;
+  border-block: 1px solid var(--border-subtle);
+}
+
+.status dl div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 14px;
+}
+
+.status dt { color: var(--text-secondary); }
+.status dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; font-weight: 550; }
+
+.modes:global(.segmented) {
+  display: flex;
+  width: 100%;
+  margin: 20px 0 22px;
+}
+
+.modes button { flex: 1; }
+.fields {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  gap: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.fields label {
+  font-weight: 550;
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+
+.fields label:not(:first-child) { margin-top: 18px; }
+.fields label span { color: var(--text-secondary); font-weight: 400; }
+.fields input { min-width: 0; width: 100%; }
+.password { position: relative; display: flex; align-items: center; }
+.password input:global(.field) { padding-right: 50px; }
+.password button {
+  position: absolute;
+  right: 5px;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  color: var(--text-secondary);
+}
+
+.password button:hover { background: var(--hover); }
+.captchaHeader, .captchaHeader button, .captcha:not([hidden]), .privacy {
+  display: flex;
+  align-items: center;
+}
+
+.captchaHeader {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.captchaHeader button {
+  gap: 4px;
+  min-height: 36px;
+  color: var(--accent-ink);
+  font-weight: 550;
+}
+
+.captchaHeader button[aria-expanded="true"] svg { transform: rotate(180deg); }
+.captcha { gap: 10px; margin: 6px 0; }
+.captcha input { flex: 1; }
+.captcha button:global(.btn) { min-height: 44px; padding: 4px 10px; }
+.captcha img { width: 90px; height: 32px; object-fit: contain; }
+.hint { margin-top: 12px; }
+.submit:global(.btn) { width: 100%; margin-top: 18px; min-height: 46px; }
+.privacy { margin-top: 14px; justify-content: center; gap: 6px; font-size: 12px; }
+
+@media (max-width: 900px) {
+  .status, .credentials { padding: 28px; }
+}
+
+@media (max-width: 735px) {
+  .main:global(.workspace) { max-width: 565px; }
+  .connection { grid-template-columns: minmax(0, 1fr); }
+  .status {
+    border-inline-end: none;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .status, .credentials { padding: 22px; }
+  .status dl { margin: 16px 0 0; padding: 14px 0 0; border-bottom: 0; gap: 7px; }
+  .status > :global(.btn), .lastError { margin-top: 14px; }
+  .connection h2 { font-size: 19px; }
+  .fields input:global(.field) { font-size: 16px; }
+  .captchaHeader button { min-height: 42px; }
+  .modes:global(.segmented) { margin: 16px 0 18px; }
+}
+
+@media (max-width: 385px) {
+  .status, .credentials { padding: 19px 16px; }
+  .status dl div { font-size: 13px; }
+  .summary { gap: 12px; }
+  .captcha button:global(.btn) { gap: 4px; padding-inline: 6px; }
+  .captcha img { width: 74px; }
+}

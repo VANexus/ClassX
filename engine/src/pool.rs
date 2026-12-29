@@ -1,4 +1,4 @@
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use socket2::{SockRef, TcpKeepalive};
 use std::time::Duration;
 use thiserror::Error;
@@ -16,14 +16,15 @@ pub struct HttpTarget {
 
 pub fn parse_http_target(raw: &str) -> Result<HttpTarget, String> {
     let url = Url::parse(raw).map_err(|e| e.to_string())?;
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+        return Err("expected an HTTP base URL without userinfo".into());
+    }
     let host = url
         .host_str()
         .ok_or_else(|| "missing host".to_string())?
         .to_string();
     let port = url.port_or_known_default().unwrap_or(80);
-    let host_header = if (url.scheme() == "http" && port == 80)
-        || (url.scheme() == "https" && port == 443)
-    {
+    let host_header = if port == 80 {
         host.clone()
     } else {
         format!("{host}:{port}")
@@ -42,41 +43,51 @@ pub fn bake_request(
     endpoint: &str,
     class_id: &str,
     jsessionid: &str,
-) -> Bytes {
-    let path = if target.base_path.is_empty() {
-        format!("/xsxkkc/{endpoint}?jx0404id={class_id}&xkzy=&trjf=&cxxdlx=1")
-    } else {
-        format!(
-            "{}/xsxkkc/{endpoint}?jx0404id={class_id}&xkzy=&trjf=&cxxdlx=1",
-            target.base_path
-        )
-    };
-    let referer_page = match endpoint {
-        "xxxkOper" => "comeInXxxk",
-        "ggxxkxkOper" => "comeInGgxxkxk",
-        "bxqjhxkOper" => "comeInBxqjhxk",
-        "knjxkOper" => "comeInKnjxk",
-        _ => "comeInBxxk",
-    };
-    let referer_path = if target.base_path.is_empty() {
-        format!("/xsxkkc/{referer_page}")
-    } else {
-        format!("{}/xsxkkc/{referer_page}", target.base_path)
-    };
-    let mut buf = BytesMut::with_capacity(384);
-    let raw = format!(
-        "GET {path} HTTP/1.1\r\n\
+    batch_id: &str,
+    cxxdlx: u8,
+) -> Result<Bytes, &'static str> {
+    if !matches!(
+        endpoint,
+        "xxxkOper" | "ggxxkxkOper" | "bxqjhxkOper" | "knjxkOper" | "bxxkOper"
+    ) || class_id.trim().is_empty()
+        || !matches!(cxxdlx, 1 | 2)
+        || batch_id.len() != 32
+        || !batch_id.bytes().all(|c| c.is_ascii_hexdigit())
+        || jsessionid.is_empty()
+        || !jsessionid
+            .bytes()
+            .all(|c| c.is_ascii_graphic() && !b";,\x22\\".contains(&c))
+    {
+        return Err("invalid submission parameters");
+    }
+    let path = format!("{}/xsxkkc/{endpoint}", target.base_path);
+    let origin = format!("http://{}", target.host_header);
+    let referer = format!(
+        "{origin}{}/xsxk/xsxk_index?jx0502zbid={batch_id}",
+        target.base_path
+    );
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("jx0404id", class_id)
+        .append_pair("xkzy", "")
+        .append_pair("trjf", "")
+        .append_pair("cxxdlx", if cxxdlx == 2 { "2" } else { "1" })
+        .finish();
+    Ok(Bytes::from(format!(
+        "POST {path} HTTP/1.1\r\n\
          Host: {}\r\n\
          Cookie: JSESSIONID={jsessionid}\r\n\
-         Referer: http://{}{referer_path}\r\n\
+         Origin: {origin}\r\n\
+         Referer: {referer}\r\n\
          User-Agent: Mozilla/5.0\r\n\
-         Accept: application/json, text/plain, */*\r\n\
+         X-Requested-With: XMLHttpRequest\r\n\
+         Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n\
+         Content-Length: {}\r\n\
+         Accept: */*\r\n\
          Accept-Encoding: identity\r\n\
-         Connection: keep-alive\r\n\r\n",
-        target.host_header, target.host_header
-    );
-    buf.extend_from_slice(raw.as_bytes());
-    buf.freeze()
+         Connection: keep-alive\r\n\r\n{body}",
+        target.host_header,
+        body.len()
+    )))
 }
 
 #[derive(Debug, Clone)]
@@ -112,8 +123,13 @@ impl RawHttpConn {
     }
 
     pub async fn warm_up(&mut self) -> Result<(), PoolError> {
-        if self.stream.is_some() {
-            return Ok(());
+        if let Some(stream) = self.stream.as_ref() {
+            // Only reconnect before writing a new frame, never after a write.
+            if matches!(stream.try_read(&mut [0u8;1]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+            {
+                return Ok(());
+            }
+            self.stream = None;
         }
         let stream = TcpStream::connect((self.target.host.as_str(), self.target.port)).await?;
         let _ = stream.set_nodelay(true);
@@ -127,24 +143,15 @@ impl RawHttpConn {
     }
 
     pub async fn send_baked(&mut self, frame: &Bytes) -> Result<RawHttpResponse, PoolError> {
-        match self.send_once(frame).await {
-            Ok(resp) => {
-                if resp.close_conn {
-                    self.stream = None;
-                }
-                Ok(resp)
-            }
-            Err(_) => {
-                self.stream = None;
-                self.read_buf.clear();
-                self.warm_up().await?;
-                let resp = self.send_once(frame).await?;
-                if resp.close_conn {
-                    self.stream = None;
-                }
-                Ok(resp)
-            }
+        // A lost response does not mean the server did not commit the POST.
+        let result = tokio::time::timeout(Duration::from_secs(10), self.send_once(frame))
+            .await
+            .unwrap_or(Err(PoolError::Timeout));
+        if !matches!(&result, Ok(resp) if !resp.close_conn) {
+            self.stream = None;
+            self.read_buf.clear();
         }
+        result
     }
 
     async fn send_once(&mut self, frame: &Bytes) -> Result<RawHttpResponse, PoolError> {
@@ -189,7 +196,15 @@ impl RawHttpConn {
                 let k = k.trim().to_ascii_lowercase();
                 let v = v.trim();
                 match k.as_str() {
-                    "content-length" => content_length = v.parse().ok(),
+                    "content-length" => {
+                        if content_length.is_some() {
+                            return Err(PoolError::Protocol("duplicate length".into()));
+                        }
+                        content_length = Some(
+                            v.parse()
+                                .map_err(|_| PoolError::Protocol("bad length".into()))?,
+                        );
+                    }
                     "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => {
                         is_chunked = true
                     }
@@ -199,45 +214,46 @@ impl RawHttpConn {
             }
         }
 
+        if is_chunked && content_length.is_some() {
+            return Err(PoolError::Protocol("ambiguous framing".into()));
+        }
         let body_bytes = if let Some(len) = content_length {
+            if len > 1 << 20 {
+                return Err(PoolError::Protocol("response too large".into()));
+            }
             while self.read_buf.len() < header_end + len {
                 let n = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut tmp))
                     .await
                     .map_err(|_| PoolError::Timeout)??;
                 if n == 0 {
-                    break;
+                    return Err(PoolError::Protocol("truncated body".into()));
                 }
                 self.read_buf.extend_from_slice(&tmp[..n]);
             }
             let end = (header_end + len).min(self.read_buf.len());
             self.read_buf[header_end..end].to_vec()
-        } else if is_chunked {
-            loop {
-                if self.read_buf[header_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
-                    break;
-                }
-                let n = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut tmp))
-                    .await
-                    .map_err(|_| PoolError::Timeout)??;
-                if n == 0 {
-                    break;
-                }
-                self.read_buf.extend_from_slice(&tmp[..n]);
-            }
-            decode_chunked(&self.read_buf[header_end..])
-        } else if close_conn {
-            loop {
-                let n = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut tmp))
-                    .await
-                    .map_err(|_| PoolError::Timeout)??;
-                if n == 0 {
-                    break;
-                }
-                self.read_buf.extend_from_slice(&tmp[..n]);
-            }
-            self.read_buf[header_end..].to_vec()
         } else {
-            self.read_buf[header_end..].to_vec()
+            // A partial JSON prefix must never acknowledge a state-changing request.
+            if !is_chunked {
+                close_conn = true;
+            }
+            loop {
+                let data = &self.read_buf[header_end..];
+                if data.len() > 1 << 20 {
+                    return Err(PoolError::Protocol("response too large".into()));
+                }
+                if is_chunked && let Some(body) = decode_chunked(data)? {
+                    break body;
+                }
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    if is_chunked {
+                        return Err(PoolError::Protocol("truncated chunks".into()));
+                    }
+                    break data.to_vec();
+                }
+                self.read_buf.extend_from_slice(&tmp[..n]);
+            }
         };
 
         Ok(RawHttpResponse {
@@ -262,25 +278,44 @@ fn parse_status_code(headers: &str) -> Result<u16, PoolError> {
         .map_err(|_| PoolError::Protocol(format!("bad status code: {code}")))
 }
 
-fn decode_chunked(data: &[u8]) -> Vec<u8> {
+fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, PoolError> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some(rel_end) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_str = String::from_utf8_lossy(&data[pos..pos + rel_end]);
-        let size_hex = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        if chunk_len == 0 {
-            break;
+    while let Some(end) = data.windows(2).position(|w| w == b"\r\n") {
+        let line = String::from_utf8_lossy(&data[..end]);
+        let len = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| PoolError::Protocol("bad chunk size".into()))?;
+        data = &data[end + 2..];
+        if len == 0 {
+            // Consume the complete trailer section before reusing the socket.
+            return Ok(
+                (data.starts_with(b"\r\n") || data.windows(4).any(|w| w == b"\r\n\r\n"))
+                    .then_some(out),
+            );
         }
-        let start = pos + rel_end + 2;
-        let end = (start + chunk_len).min(data.len());
-        out.extend_from_slice(&data[start..end]);
-        pos = end + 2;
+        if len > 1 << 20 {
+            return Err(PoolError::Protocol("chunk too large".into()));
+        }
+        if data.len() < len + 2 {
+            return Ok(None);
+        }
+        if &data[len..len + 2] != b"\r\n" {
+            return Err(PoolError::Protocol("bad chunk terminator".into()));
+        }
+        out.extend_from_slice(&data[..len]);
+        data = &data[len + 2..];
     }
-    out
+    Ok(None)
+}
+
+#[test]
+fn incomplete_chunks_cannot_confirm_success() {
+    let partial = b"10\r\n{\"success\":true}\r\n";
+    assert!(decode_chunked(partial).unwrap().is_none());
+    assert!(decode_chunked(b"xyz\r\n").is_err());
+    let mut complete = partial.to_vec();
+    complete.extend_from_slice(b"0\r\n\r\n");
+    assert_eq!(
+        decode_chunked(&complete).unwrap().unwrap(),
+        br#"{"success":true}"#
+    );
 }

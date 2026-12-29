@@ -1,0 +1,19 @@
+[Unit]
+Description=SOCL clock fallback when NTP is unsynchronized
+After=network-online.target systemd-timesyncd.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/socl-x-time.py --apply
+DynamicUser=yes
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_SYS_TIME
+CapabilityBoundingSet=CAP_SYS_TIME
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+TimeoutStartSec=25

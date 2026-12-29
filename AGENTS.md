@@ -15,3 +15,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
 
 <!-- END:nextjs-agent-upgrade -->
+
+## SOCL-X deployment
+
+Use the registered SOCL-X route `/ClassX` (case-sensitive, prefix preserved) on port `13100` for frontend releases and verification. Run `bash tools/deploy-classx.sh` on the Socl host. Verify the prefixed login, courses and API paths through the router. Keep internal Go and Rust services separate from the web entry point.

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
@@ -32,8 +33,11 @@ type Server struct {
 	nextURL   string
 	sampleCSV string
 
-	capMu    sync.Mutex
-	tempSess map[string]string
+	settingsMu       sync.Mutex
+	roundMu          sync.Mutex
+	lastRoundAttempt time.Time
+	capMu            sync.Mutex
+	tempSess         map[string]string
 }
 
 func New(
@@ -83,6 +87,7 @@ func (s *Server) Handler() http.Handler {
 	// Courses & global settings
 	mux.HandleFunc("GET /api/settings/public", s.authSvc.RequireAuth(s.handleGetPublicSettings))
 	mux.HandleFunc("PUT /api/admin/settings", s.authSvc.RequireAdmin(s.handleUpdateGlobalSettings))
+	mux.HandleFunc("GET /api/timetable", s.authSvc.RequireAuth(s.handleTimetable))
 	mux.HandleFunc("GET /api/courses", s.authSvc.RequireAuth(s.handleListCourses))
 	mux.HandleFunc("POST /api/courses/sync", s.authSvc.RequireAdmin(s.handleSyncCourses))
 	mux.HandleFunc("POST /api/courses/import-sample", s.authSvc.RequireAdmin(s.handleImportSample))
@@ -96,6 +101,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/jobs/{id}/arm", s.authSvc.RequireAuth(s.handleArmJob))
 	mux.HandleFunc("POST /api/jobs/{id}/disarm", s.authSvc.RequireAuth(s.handleDisarmJob))
 	mux.HandleFunc("POST /api/jobs/{id}/fire", s.authSvc.RequireAuth(s.handleFireJob))
+	mux.HandleFunc("GET /api/jobs/{id}/events", s.authSvc.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		u, _ := auth.UserFromContext(r.Context())
+		events, err := s.store.JobEvents(r.Context(), u.ID, r.PathValue("id"))
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "读取执行记录失败"})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"events": events})
+	}))
 	mux.HandleFunc("GET /api/jobs/{id}/attempts", s.authSvc.RequireAuth(s.handleJobAttempts))
 
 	// Quant Engine & SSE Telemetry
@@ -149,22 +163,39 @@ func (s *Server) handlePublicCaptcha(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePublicJwxtLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		StudentNo  string `json:"studentNo"`
-		Password   string `json:"password"`
-		Captcha    string `json:"captcha"`
-		InviteCode string `json:"inviteCode"`
+		StudentNo   string `json:"studentNo"`
+		Password    string `json:"password"`
+		Captcha     string `json:"captcha"`
+		InviteCode  string `json:"inviteCode"`
+		AutoCaptcha bool   `json:"autoCaptcha"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	tempSess := ""
-	if c, err := r.Cookie("jwxt_captcha_sid"); err == nil {
-		tempSess = c.Value
+	var cookie string
+	var err error
+	autoAttempts := 0
+	if body.AutoCaptcha || strings.TrimSpace(body.Captcha) == "" {
+		res, autoErr := s.jwxt.AutoLogin(r.Context(), strings.TrimSpace(body.StudentNo), body.Password, 6)
+		err = autoErr
+		if err == nil {
+			cookie = res.Cookie
+			autoAttempts = res.Attempts
+		}
+	} else {
+		tempSess := ""
+		if c, cookieErr := r.Cookie("jwxt_captcha_sid"); cookieErr == nil {
+			tempSess = c.Value
+		}
+		cookie, err = s.jwxt.Login(r.Context(), tempSess, strings.TrimSpace(body.StudentNo), body.Password, strings.TrimSpace(body.Captcha))
 	}
-	cookie, err := s.jwxt.Login(r.Context(), tempSess, strings.TrimSpace(body.StudentNo), body.Password, strings.TrimSpace(body.Captcha))
 	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		status := http.StatusUnauthorized
+		if errors.Is(err, jwxt.ErrOCRNotConfigured) {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	detectedID, realName := s.jwxt.FetchStudentProfile(r.Context(), cookie)
@@ -190,7 +221,7 @@ func (s *Server) handlePublicJwxtLogin(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:               now,
 	})
 	s.authSvc.SetSessionCookie(w, token)
-	writeJSON(w, http.StatusOK, map[string]any{"user": u, "jwxtStatus": "active"})
+	writeJSON(w, http.StatusOK, map[string]any{"user": u, "jwxtStatus": "active", "autoCaptcha": autoAttempts > 0, "captchaAttempts": autoAttempts})
 }
 
 func (s *Server) handlePublicJwxtSession(w http.ResponseWriter, r *http.Request) {
@@ -208,7 +239,6 @@ func (s *Server) handlePublicJwxtSession(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSESSIONID 不能为空"})
 		return
 	}
-	_ = s.jwxt.EnterSelectionContext(r.Context(), cookie, jwxt.DefaultBatchID)
 	if ok, msg := s.jwxt.CheckSession(r.Context(), cookie); !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": msg})
 		return
@@ -310,20 +340,37 @@ func (s *Server) handleCaptcha(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleJwxtLogin(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFromContext(r.Context())
 	var body struct {
-		StudentNo string `json:"studentNo"`
-		Password  string `json:"password"`
-		Captcha   string `json:"captcha"`
+		StudentNo   string `json:"studentNo"`
+		Password    string `json:"password"`
+		Captcha     string `json:"captcha"`
+		AutoCaptcha bool   `json:"autoCaptcha"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	s.capMu.Lock()
-	tempSess := s.tempSess[u.ID]
-	s.capMu.Unlock()
-	cookie, err := s.jwxt.Login(r.Context(), tempSess, body.StudentNo, body.Password, body.Captcha)
+	var cookie string
+	var err error
+	autoAttempts := 0
+	if body.AutoCaptcha || strings.TrimSpace(body.Captcha) == "" {
+		res, autoErr := s.jwxt.AutoLogin(r.Context(), strings.TrimSpace(body.StudentNo), body.Password, 6)
+		err = autoErr
+		if err == nil {
+			cookie = res.Cookie
+			autoAttempts = res.Attempts
+		}
+	} else {
+		s.capMu.Lock()
+		tempSess := s.tempSess[u.ID]
+		s.capMu.Unlock()
+		cookie, err = s.jwxt.Login(r.Context(), tempSess, body.StudentNo, body.Password, body.Captcha)
+	}
 	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		status := http.StatusUnauthorized
+		if errors.Is(err, jwxt.ErrOCRNotConfigured) {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	pwEnc, _ := s.vault.Encrypt(body.Password)
@@ -342,7 +389,7 @@ func (s *Server) handleJwxtLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Publish(u.ID, "session_heartbeat", map[string]any{"status": "active", "verifiedAt": now})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "active", "verifiedAt": now})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "active", "verifiedAt": now, "autoCaptcha": autoAttempts > 0, "captchaAttempts": autoAttempts})
 }
 
 func (s *Server) handleJwxtImportSession(w http.ResponseWriter, r *http.Request) {
@@ -364,7 +411,6 @@ func (s *Server) handleJwxtImportSession(w http.ResponseWriter, r *http.Request)
 	status := "active"
 	lastErr := ""
 	if !body.SkipVerify {
-		_ = s.jwxt.EnterSelectionContext(r.Context(), cookie, jwxt.DefaultBatchID)
 		ok, msg := s.jwxt.CheckSession(r.Context(), cookie)
 		if !ok {
 			status = "expired"
@@ -422,6 +468,7 @@ func (s *Server) handleJwxtCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPublicSettings(w http.ResponseWriter, r *http.Request) {
+	s.refreshRound(r.Context(), false)
 	gs, err := s.store.GetGlobalSettings(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -431,19 +478,68 @@ func (s *Server) handleGetPublicSettings(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUpdateGlobalSettings(w http.ResponseWriter, r *http.Request) {
-	cur, err := s.store.GetGlobalSettings(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
 	var body store.GlobalSettings
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if body.FireAt > 0 {
-		cur.FireAt = body.FireAt
+	cur, err := s.updateSettings(r, body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
+	if cur.FireMode == "auto" {
+		s.refreshRound(r.Context(), true)
+		if latest, e := s.store.GetGlobalSettings(r.Context()); e == nil {
+			cur = latest
+		}
+	}
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) updateSettings(r *http.Request, body store.GlobalSettings) (*store.GlobalSettings, error) {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	cur, err := s.store.GetGlobalSettings(r.Context())
+	if err != nil {
+		return nil, errors.New("无法读取全局设置")
+	}
+	// Older admin clients sent a positive timestamp without a mode.
+	if body.FireMode == "" && body.FireAt > 0 {
+		body.FireMode = "manual"
+	}
+	if body.RoundNumber != 0 {
+		if body.RoundNumber < 2 || body.RoundNumber > 5 {
+			return nil, errors.New("支持第二至第五轮")
+		}
+		if body.FireMode == "auto" && (cur.RoundNumber != body.RoundNumber || cur.AutoNext != body.AutoNext) {
+			cur.FireAt = 0
+			cur.RoundCheckedAt = 0
+			cur.RoundSyncError = ""
+		}
+		cur.RoundNumber = body.RoundNumber
+		cur.AutoNext = body.AutoNext && body.FireMode == "auto"
+	}
+	switch body.FireMode {
+	case "manual":
+		if body.FireAt <= time.Now().UnixMilli() {
+			return nil, errors.New("请填写未来的手动开抢时间")
+		}
+		cur.FireAt = body.FireAt
+		cur.RoundCheckedAt = 0
+		cur.RoundSyncError = ""
+	case "auto":
+		if cur.FireMode != "auto" {
+			cur.FireAt = 0
+			cur.RoundCheckedAt = 0
+			cur.RoundSyncError = ""
+		}
+	case "":
+		body.FireMode = cur.FireMode
+	default:
+		return nil, errors.New("无效的时间来源")
+	}
+	cur.FireMode = body.FireMode
 	cur.LeadMs = body.LeadMs
 	if body.WaveIntervalMs > 0 {
 		cur.WaveIntervalMs = body.WaveIntervalMs
@@ -455,10 +551,9 @@ func (s *Server) handleUpdateGlobalSettings(w http.ResponseWriter, r *http.Reque
 		cur.MaxConcurrentGroups = body.MaxConcurrentGroups
 	}
 	if err := s.store.SaveGlobalSettings(r.Context(), *cur); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+		return nil, errors.New("无法保存全局设置")
 	}
-	writeJSON(w, http.StatusOK, cur)
+	return cur, nil
 }
 
 func (s *Server) handleListCourses(w http.ResponseWriter, r *http.Request) {
@@ -475,10 +570,7 @@ func (s *Server) handleListCourses(w http.ResponseWriter, r *http.Request) {
 		if seeded, err := jwxt.ImportReconCSV("__global__", csvPath); err == nil && len(seeded) > 0 {
 			_ = s.store.ReplaceGlobalCourses(r.Context(), seeded)
 			courses = seeded
-			if gs, err := s.store.GetGlobalSettings(r.Context()); err == nil {
-				gs.CatalogSyncedAt = time.Now().UnixMilli()
-				_ = s.store.SaveGlobalSettings(r.Context(), *gs)
-			}
+			s.markCatalogSynced(r.Context(), time.Now().UnixMilli())
 		}
 	}
 	gs, _ := s.store.GetGlobalSettings(r.Context())
@@ -511,10 +603,7 @@ func (s *Server) handleSyncCourses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	if gs, err := s.store.GetGlobalSettings(r.Context()); err == nil {
-		gs.CatalogSyncedAt = now
-		_ = s.store.SaveGlobalSettings(r.Context(), *gs)
-	}
+	s.markCatalogSynced(r.Context(), now)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(courses), "syncedAt": now})
 }
 
@@ -533,10 +622,7 @@ func (s *Server) handleImportSample(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	if gs, err := s.store.GetGlobalSettings(r.Context()); err == nil {
-		gs.CatalogSyncedAt = now
-		_ = s.store.SaveGlobalSettings(r.Context(), *gs)
-	}
+	s.markCatalogSynced(r.Context(), now)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(courses), "syncedAt": now})
 }
 
@@ -598,17 +684,22 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		body.Name = "抢课任务 " + time.Now().Format("01-02 15:04")
 	}
 	if body.Mode == "scheduled" {
-		if gs, err := s.store.GetGlobalSettings(r.Context()); err == nil {
-			if body.FireAt == 0 || u.Role != "admin" {
-				body.FireAt = gs.FireAt
-			}
-			if u.Role != "admin" {
-				body.LeadMs = gs.LeadMs
-				body.WaveIntervalMs = gs.WaveIntervalMs
-				body.MaxWaves = gs.MaxWaves
-				body.MaxConcurrentGroups = gs.MaxConcurrentGroups
-			}
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+		gs, err := s.store.GetGlobalSettings(r.Context())
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": "读取开抢时间失败"})
+			return
 		}
+		body.FireAt = gs.FireAt
+		if body.ArmNow && gs.FireAt <= time.Now().UnixMilli() {
+			writeJSON(w, 409, map[string]string{"error": "开抢时间待定或已过，请先保存草稿"})
+			return
+		}
+		body.LeadMs = gs.LeadMs
+		body.WaveIntervalMs = gs.WaveIntervalMs
+		body.MaxWaves = gs.MaxWaves
+		body.MaxConcurrentGroups = gs.MaxConcurrentGroups
 	}
 	if body.WaveIntervalMs == 0 {
 		body.WaveIntervalMs = 35
@@ -694,6 +785,8 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleArmJob(w http.ResponseWriter, r *http.Request) {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	u, _ := auth.UserFromContext(r.Context())
 	job, err := s.store.GetJob(r.Context(), u.ID, r.PathValue("id"))
 	if err != nil {
@@ -704,8 +797,19 @@ func (s *Server) handleArmJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "任务正在执行"})
 		return
 	}
-	if err := s.store.UpdateJobStatus(r.Context(), job.ID, "armed", ""); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if job.Mode == "scheduled" {
+		valid := job.FireAt > time.Now().UnixMilli()
+		if job.PersonalRound == 0 {
+			gs, e := s.store.GetGlobalSettings(r.Context())
+			valid = valid && e == nil && job.FireAt == gs.FireAt
+		}
+		if !valid {
+			writeJSON(w, 409, map[string]string{"error": "开抢时间待定、已过或已更新，请刷新后再试"})
+			return
+		}
+	}
+	if ok, err := s.store.ArmDraft(r.Context(), *job); !ok || err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "任务已执行或状态已变化，无法再次武装"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "armed"})
@@ -718,8 +822,14 @@ func (s *Server) handleDisarmJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "任务不存在"})
 		return
 	}
-	s.oms.Cancel(r.Context(), job.ID)
-	_ = s.store.UpdateJobStatus(r.Context(), job.ID, "draft", "")
+	if job.Status != "armed" {
+		writeJSON(w, 409, map[string]string{"error": "只能撤销尚未执行的已武装任务"})
+		return
+	}
+	if ok, e := s.store.DisarmPending(r.Context(), job.ID, u.ID); e != nil || !ok {
+		writeJSON(w, 409, map[string]string{"error": "任务状态已变化"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "draft"})
 }
 
@@ -762,9 +872,11 @@ func (s *Server) handleCalibrate(w http.ResponseWriter, r *http.Request) {
 		Samples   int    `json:"samples"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	if body.TargetURL == "" {
-		body.TargetURL = s.jwxt.BaseURL
+	if body.TargetURL != "" && body.TargetURL != s.jwxt.BaseURL {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅允许校准已配置的教务地址"})
+		return
 	}
+	body.TargetURL = s.jwxt.BaseURL
 	if body.Samples == 0 {
 		body.Samples = 8
 	}
