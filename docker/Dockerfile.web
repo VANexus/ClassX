@@ -8,7 +8,9 @@ ENV NEXT_PUBLIC_BASE_PATH=${NEXT_PUBLIC_BASE_PATH} \
     GO_API_BASE=${GO_API_BASE} \
     NEXT_TELEMETRY_DISABLED=1
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/design-system/package.json ./packages/design-system/package.json
 RUN pnpm install --frozen-lockfile
+COPY packages ./packages
 COPY app ./app
 COPY components ./components
 COPY lib ./lib

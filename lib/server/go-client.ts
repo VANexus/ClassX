@@ -1,6 +1,7 @@
 import "server-only";
 import { cookies } from "next/headers";
 import setCookie from "set-cookie-parser";
+import { getGoApiBase } from "@/lib/server/env";
 
 export class GoAPIError extends Error {
   constructor(
@@ -14,7 +15,7 @@ export class GoAPIError extends Error {
 }
 
 export function goApiBase(): string {
-  return (process.env.GO_API_BASE ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
+  return getGoApiBase();
 }
 
 async function buildCookieHeader(): Promise<string> {
@@ -30,10 +31,10 @@ export async function forwardSetCookies(res: Response): Promise<void> {
   if (raw.length === 0) return;
   const parsed = setCookie.parse(raw, { decodeValues: false });
   const store = await cookies();
-	for (const ck of parsed) {
-		if ((ck.maxAge !== undefined && ck.maxAge <= 0) || (ck.expires && ck.expires.getTime() <= Date.now())) {
-			store.delete({ name: ck.name, path: ck.path || "/" });
-		} else {
+  for (const ck of parsed) {
+    if ((ck.maxAge !== undefined && ck.maxAge <= 0) || (ck.expires && ck.expires.getTime() <= Date.now())) {
+      store.delete({ name: ck.name, path: ck.path || "/" });
+    } else {
       store.set(ck.name, ck.value, {
         path: ck.path || "/",
         httpOnly: ck.httpOnly,

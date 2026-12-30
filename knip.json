@@ -1,0 +1,28 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreExportsUsedInFile": true,
+  "ignoreIssues": {
+    "lib/server/data.ts": ["exports"],
+    "lib/types.ts": ["types"]
+  },
+  "workspaces": {
+    ".": {
+      "entry": [
+        "app/globals.css",
+        "tests/*.test.mjs"
+      ],
+      "project": [
+        "app/**/*.{ts,tsx,css}",
+        "components/**/*.{ts,tsx}",
+        "lib/**/*.{ts,tsx}",
+        "tools/**/*.mjs",
+        "tests/**/*.mjs"
+      ]
+    },
+    "packages/design-system": {
+      "project": [
+        "src/**/*.{ts,tsx}"
+      ]
+    }
+  }
+}

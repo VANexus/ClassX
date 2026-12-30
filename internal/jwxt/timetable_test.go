@@ -8,12 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestTimetableSnapshot(t *testing.T) {
-	b, e := os.ReadFile("../../recon/pages/comeXkjglb-live.html")
+	b, e := os.ReadFile(filepath.Join("testdata", "comeXkjglb-live.fixture"))
 	if e != nil {
 		t.Fatal(e)
 	}

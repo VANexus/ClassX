@@ -8,9 +8,9 @@ import (
 )
 
 func TestParseCurriculumHTMLFromRecon(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "recon", "pages", "pyfazd_query-live.html"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "pyfazd_query-live.fixture"))
 	if err != nil {
-		t.Skipf("recon pyfazd html missing: %v", err)
+		t.Fatalf("read pyfazd fixture: %v", err)
 	}
 	plan, err := ParseCurriculumHTML(raw)
 	if err != nil {

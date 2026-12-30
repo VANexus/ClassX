@@ -1,3 +1,5 @@
+import { GeistMono } from "geist/font/mono";
+import { GeistSans } from "geist/font/sans";
 import type { Metadata } from "next";
 import { Suspense } from "react";
 import { AppSessionProvider } from "@/components/AppSessionProvider";
@@ -31,12 +33,12 @@ export default function RootLayout({
   modal: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN" suppressHydrationWarning>
+    <html lang="zh-CN" suppressHydrationWarning className={`${GeistSans.variable} ${GeistMono.variable}`}>
       <head>
+        {/* biome-ignore lint/security/noDangerouslySetInnerHtml: static pre-paint theme script with no user input */}
         <script dangerouslySetInnerHTML={{ __html: appearance }} />
       </head>
       <body>
-        <div aria-hidden="true" className="scenery" />
         <Suspense fallback={null}>
           <AppSessionProvider>
             {children}

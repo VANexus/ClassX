@@ -25,8 +25,7 @@ fi
 work=$(mktemp -d "$router/.classx-build-XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 # Copy only build inputs. Never send runtime settings, user data or logs to Next.
-inputs=(app components lib node_modules package.json pnpm-lock.yaml pnpm-workspace.yaml proxy.ts next.config.ts tsconfig.json next-env.d.ts)
-if [[ -d third_party ]]; then inputs+=(third_party); fi
+inputs=(app components lib packages node_modules package.json pnpm-lock.yaml pnpm-workspace.yaml proxy.ts next.config.ts tsconfig.json next-env.d.ts)
 if [[ -d public ]]; then inputs+=(public); fi
 cp -a --reflink=auto "${inputs[@]}" "$work/"
 (

@@ -1,0 +1,108 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "files": {
+    "includes": [
+      "app/**/*.{ts,tsx,css}",
+      "components/**/*.{ts,tsx}",
+      "lib/**/*.{ts,tsx}",
+      "packages/design-system/src/**/*.{ts,tsx,css}",
+      "tools/**/*.mjs",
+      "proxy.ts",
+      "next.config.ts",
+      "!app/**/*.module.css",
+      "!components/**/*.module.css"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 110,
+    "lineEnding": "lf"
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "jsxQuoteStyle": "double",
+      "semicolons": "always",
+      "trailingCommas": "all"
+    }
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "correctness": {
+        "useExhaustiveDependencies": "warn",
+        "noUnusedImports": "error",
+        "noUnusedVariables": "error",
+        "noUnusedFunctionParameters": "warn"
+      },
+      "suspicious": {
+        "noArrayIndexKey": "warn",
+        "noShadowRestrictedNames": "warn"
+      },
+      "style": {
+        "noNonNullAssertion": "warn",
+        "useImportType": "warn",
+        "useTemplate": "warn",
+        "useConst": "warn",
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "paths": {
+              "radix-ui": "业务代码请通过 @socl-x/design-system 消费组件，禁止直引 radix-ui。",
+              "@radix-ui/react-dialog": "业务代码请使用 @socl-x/design-system 的 Dialog，禁止直引 @radix-ui/react-dialog。",
+              "@radix-ui/react-tabs": "业务代码请使用 @socl-x/design-system 的 Tabs，禁止直引 @radix-ui/react-tabs。",
+              "@openuidev/react-lang": "SOCL-X 未启用 A2UI 动态渲染，禁止引入 @openuidev/react-lang。",
+              "streamdown": "SOCL-X 未启用 streamdown，禁止引入。"
+            }
+          }
+        }
+      },
+      "complexity": {
+        "useOptionalChain": "warn",
+        "noUselessCatch": "warn"
+      },
+      "a11y": {
+        "useKeyWithClickEvents": "warn",
+        "noStaticElementInteractions": "warn",
+        "noSvgWithoutTitle": "off"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["packages/design-system/src/ui/**/*.{ts,tsx}"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "app/admin/jobs/JobsAdminClient.tsx",
+        "app/admin/reputation/ReputationCmsClient.tsx",
+        "app/admin/users/UsersClient.tsx",
+        "app/plan/PlanClient.tsx",
+        "components/ConfirmReasonDialog.tsx",
+        "components/ReputationModalShell.tsx"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": "off"
+          }
+        }
+      }
+    }
+  ]
+}

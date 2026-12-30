@@ -28,9 +28,12 @@ python3 -m unittest discover -s tools/time-sync
 echo "=== [5/8] Node schedule & frontend state ITF tests ==="
 node --test tests/schedule.test.mjs tests/frontend_state.test.mjs tests/hub_frontend.test.mjs
 
-echo "=== [6/8] Next.js typecheck, lint & dual builds ==="
+echo "=== [6/8] Next.js gates (Biome, ESLint, typecheck, arch:check, knip, ds tests) & dual builds ==="
+pnpm check
 pnpm typecheck
-pnpm lint
+pnpm arch:check
+pnpm knip
+pnpm test:ds
 pnpm build
 NEXT_PUBLIC_BASE_PATH=/ClassX pnpm build
 

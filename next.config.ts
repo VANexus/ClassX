@@ -1,8 +1,9 @@
-import type { NextConfig } from "next";
 import path from "node:path";
+import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  transpilePackages: ["@socl-x/design-system"],
   basePath: process.env.NEXT_PUBLIC_BASE_PATH ?? "",
   cacheComponents: true,
   partialPrefetching: true,

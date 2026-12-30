@@ -1,0 +1,6 @@
+{
+  "*.{ts,tsx,js,mjs,cjs,json}": ["biome check --write"],
+  "app/globals.css": ["biome check --write"],
+  "packages/design-system/src/tokens.css": ["biome check --write"],
+  "*.{ts,tsx,mjs}": ["eslint"]
+}

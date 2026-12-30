@@ -1,23 +1,19 @@
-# SOCL-X Domain Glossary (`CONTEXT.md`)
+# CONTEXT.md — SOCL-X 领域词典
 
-Canonical domain vocabulary for code, specs (`specs/quint/*.qnt`), ADRs, and architecture reviews. Keep code symbols, UI labels, and formal specs aligned with these terms.
+全仓统一使用下列术语，代码、接口、界面与文档保持同一叫法。
 
-| Term | Meaning |
+| 术语 | 含义 |
 | --- | --- |
-| **Student** | An authenticated user identified by a verified campus student number returned from the university portal (`jwxt`). |
-| **CampusSession** | A verified `JSESSIONID` credential bound to a `Student`, stored encrypted in PostgreSQL with an explicit status (`disconnected`, `active`, `expired`, `rebind_required`) and optimistic version counter. |
-| **RoundWindow** | A published registration time range (`selectionTerm`, `roundNumber` in `2..5`, `startAt`, `endAt`) read from the portal's `xklc_list` table. |
-| **SelectionBatch** | A live 32-hex `jx0502zbid` entry link belonging to an open `RoundWindow`, confirmed via `xsxk_index` and `xklc_view` selection controls. |
-| **CourseCatalog** | The shared catalog of teaching classes (`classId`, `endpoint`, `courseCode`, `credits`, `scheduleRaw`, `seats`) synced into PostgreSQL and snapshotted asynchronously to MongoDB. |
-| **VolunteerTicket** | A student's ordered draft selection plan composed of one or more `VolunteerGroup` entries before saving as a `Job`. |
-| **VolunteerGroup** | A logical slot (keyed by `groupKey`) whose candidates are tried in ascending `priority` order; at most one candidate may fill per group. |
-| **Job** | A persistent execution intent (`draft`, `armed`, `running_preflight`, `running_dispatched`, `reconciling`, `succeeded`, `partial`, `failed`, `cancelled`, `archived`) owned by one `Student`. |
-| **Target** | One teaching class candidate inside a `Job`'s `VolunteerGroup`, tracking its own status (`pending`, `submitted`, `skipped`, `failed`) and reconciliation level. |
-| **ExecutionRun** | One concrete dispatch attempt identified by `(jobId, runId)` carrying the clock offset, validated targets, and fallback policy handed to the Rust engine. |
-| **ExecutionEvent** | A strictly monotonic sequenced event (`seq = 1..N`) emitted by `socl-engine` over `/v3/jobs/{id}/events?after_seq=N` and retained until explicit `ack`. |
-| **Attempt** | A recorded HTTP submission outcome for one `(jobId, runId, engineSeq)` wave, deduplicated in PostgreSQL and never replayed after an uncertain transport error. |
-| **Reconciliation** | Post-execution read-only verification against the portal's enrolled results (`comeXkjglb`), yielding `exact_class_id`, `fallback_course_schedule`, or `unconfirmed`. |
-| **ClockCalibration** | A measured HTTP `Date` jump-edge offset (`serverOffsetMs`, `rttP50Us`, `rttP99Us`, `samples`) cached in Redis for a configured target URL and validated before any timed dispatch. |
-| **TelemetryStream** | A per-student resumable Redis Streams feed (`Last-Event-ID`) exposed over `GET /api/stream`, closed immediately when a student is kicked or disabled. |
-| **ArchiveRecord** | An asynchronous MongoDB document (`job_audit_archives`, `seat_observations`, `catalog_snapshots`) materialized from PostgreSQL's transactional outbox outside the commit hot path. |
-| **WatchPolicy** | Execution behavior for余量捡漏 watch jobs: `single_shot` (stop after first triggered run) or `continuous` (re-arm remaining pending groups after cooldown). |
+| **SOCL-X（`/ClassX`）** | 广东财经大学智能选课中台。生产路由注册前缀为 `/ClassX`（区分大小写，端口 `13100`）。 |
+| **教务会话（JWXT Session）** | 经学校教务系统验证后的有效 `JSESSIONID` 与对应身份凭据，所有上游只读/提交操作均以此为准。 |
+| **选课轮次（Round）** | 通过 `xklc_list` 动态解析出的唯一开放批次（32 位十六进制 ID 及可见时间窗）；禁止跨轮次复用旧 ID。 |
+| **培养方案（Curriculum）** | 专业培养方案与学分模块规则（如通识必修/选修、子模块最低学分），用于学业进度诊断。 |
+| **学业进度（Academic Progress）** | 已修课程、通过学分与各模块缺口快照，用于推荐课程与选课核对。 |
+| **个人课表（Timetable）** | 上游教务系统当前已选课程快照，与本地志愿草稿严格区分。 |
+| **志愿与备选组（Volunteer Group）** | 学生编排的选课优先级清单；同组备选互不计冲突，主志愿明确满员时才按序尝试同组替补。 |
+| **选课任务（Job）** | 持久化在控制面的定时/即时执行任务，经 Go 控制面下发给 Rust 引擎（`/v3` UDS）执行。 |
+| **校时同步（Clock Sync）** | 针对教务目标地址进行多次 HEAD Date 跳秒采样估算服务器偏差与 RTT，仅用于定时补偿，不承诺绝对精度。 |
+| **口碑红黑榜（Reputation）** | 加密存储并受管理后台维护的课程/教师评价信息（红榜 / 黑榜 / 中立 / 未评），支持别名归一化映射。 |
+| **别名映射（Alias）** | 将不同写法的课程名或教师名映射到标准名称，确保口碑检索与匹配一致。 |
+| **邀请码与准入（Invite）** | 控制平台注册/首次登录准入的邀请码及开关策略（环境变量默认 / 开启 / 关闭）。 |
+| **已加入 vs 教务已选** | 「已加入」仅指本地志愿草稿；「教务已选」仅指教务课表真实返回并确认的已选课程。 |

@@ -1,5 +1,5 @@
-import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
+import { NextResponse } from "next/server";
 
 const SESSION_COOKIE = "socl_session";
 
@@ -24,8 +24,5 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: [
-    "/",
-    "/((?!api|_next/static|_next/image|favicon\\.ico|icon\\.svg|art/).*)",
-  ],
+  matcher: ["/", "/((?!api|_next/static|_next/image|favicon\\.ico|icon\\.svg).*)"],
 };
