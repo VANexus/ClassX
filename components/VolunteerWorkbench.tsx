@@ -17,25 +17,33 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle, ArrowRight, CalendarClock, Check, ChevronDown, ChevronUp,
   GripVertical, Layers, Pencil, Trash2, X,
 } from "lucide-react";
-import type { ConflictPair, GlobalSettings } from "@/lib/types";
+import type { ConflictPair, EnrolledCourse, GlobalSettings } from "@/lib/types";
 import { campusTime, scheduleName, scheduleNote } from "@/lib/round";
+import { parseCredits } from "@/lib/schedule";
+import { canSubmitScheduledAction } from "@/lib/sessionState";
 import type { VolunteerItem } from "./WeeklyTimetable";
 import styles from "./VolunteerWorkbench.module.css";
 
 type Props = {
   ticket: VolunteerItem[];
   setTicket: React.Dispatch<React.SetStateAction<VolunteerItem[]>>;
+  enrolled: EnrolledCourse[];
   conflicts: ConflictPair[];
   settings: GlobalSettings | null;
   jobName: string;
   setJobName: (v: string) => void;
+  editingDraftId?: string;
   mode: "scheduled" | "watch";
   setMode: (m: "scheduled" | "watch") => void;
+  watchPolicy: "single_shot" | "continuous";
+  setWatchPolicy: (p: "single_shot" | "continuous") => void;
+  fallbackOnConflict: boolean;
+  setFallbackOnConflict: (v: boolean) => void;
   watchIntervalMs: number;
   setWatchIntervalMs: (v: number) => void;
   busy: boolean;
@@ -102,7 +110,8 @@ function Conflicts({ pairs }: { pairs: ConflictPair[] }) {
 }
 
 export function VolunteerWorkbench({
-  ticket, setTicket, conflicts, settings, jobName, setJobName, mode, setMode, watchIntervalMs,
+  ticket, setTicket, enrolled, conflicts, settings, jobName, setJobName, editingDraftId, mode, setMode,
+  watchPolicy, setWatchPolicy, fallbackOnConflict, setFallbackOnConflict, watchIntervalMs,
   setWatchIntervalMs, busy, alreadySelected, saveError, clearError, onSave, onTimetable, onBrowse,
 }: Props) {
   const sensors = useSensors(
@@ -110,8 +119,14 @@ export function VolunteerWorkbench({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const dialog = useRef<HTMLDialogElement>(null);
+  const [modalOpen, setModalOpen] = useState(false);
   const [checkedTime, setCheckedTime] = useState(0);
   const [clearing, setClearing] = useState(false);
+  useEffect(() => {
+    if (!modalOpen) return;
+    const id = window.setInterval(() => setCheckedTime(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [modalOpen]);
   const handleDragEnd = ({ active, over }: DragEndEvent) => {
     if (!over || active.id === over.id) return;
     setTicket(items => {
@@ -129,19 +144,29 @@ export function VolunteerWorkbench({
     return rank;
   });
 
+  const enrolledCredits = enrolled.reduce((acc, c) => acc + (c.creditsNum ?? parseCredits(c.credits)), 0);
+  const plannedCredits = ticket.reduce((acc, c, i) => acc + (positions[i] === 1 ? (c.creditsNum ?? parseCredits(c.credits)) : 0), 0);
+
   const scheduled = mode === "scheduled";
-  const canSchedule = !!settings?.fireAt && settings.fireAt > checkedTime;
-  const invalidInterval = !scheduled && (!Number.isInteger(watchIntervalMs) || watchIntervalMs < 500);
+  const canSchedule = canSubmitScheduledAction(settings?.fireAt ?? 0, checkedTime, false);
+  const invalidInterval = !scheduled && (!Number.isInteger(watchIntervalMs) || watchIntervalMs < 500 || watchIntervalMs > 60000);
   const disabled = busy || !ticket.length || alreadySelected || invalidInterval;
   const review = () => {
     setCheckedTime(Date.now());
     setClearing(false);
     clearError();
+    setModalOpen(true);
     dialog.current?.showModal();
   };
   const submit = async (activate: boolean) => {
-    if (disabled || (activate && scheduled && !canSchedule)) return;
-    if (await onSave(activate)) dialog.current?.close();
+    const freshNow = Date.now();
+    setCheckedTime(freshNow);
+    const stillValid = canSubmitScheduledAction(settings?.fireAt ?? 0, freshNow, busy);
+    if (disabled || (activate && scheduled && !stillValid)) return;
+    if (await onSave(activate)) {
+      setModalOpen(false);
+      dialog.current?.close();
+    }
   };
 
   return (
@@ -174,6 +199,9 @@ export function VolunteerWorkbench({
               <button type="button" onClick={() => { setTicket([]); setClearing(false); }}>确认清空</button>
             </div> : <button type="button" onClick={() => setClearing(true)}>清空</button>}
           </div>
+          <p className={styles.hint}>
+            学分估算：已选 {enrolledCredits.toFixed(1)} · 本次首选 +{plannedCredits.toFixed(1)} · 预计 {(enrolledCredits + plannedCredits).toFixed(1)}
+          </p>
           <p className={styles.hint}>拖动或用箭头调整顺序。同组按顺序选一门，不同组独立执行。</p>
           <DndContext id="course-preferences" sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
             <SortableContext items={ticket.map(t => t.classId)} strategy={verticalListSortingStrategy}>
@@ -192,9 +220,10 @@ export function VolunteerWorkbench({
       )}
 
       <dialog ref={dialog} aria-labelledby="review-title" className={styles.dialog}
+        onClose={() => setModalOpen(false)}
         onCancel={e => { if (busy) e.preventDefault(); }}>
         <div className={styles.reviewHead}>
-          <h2 id="review-title">核对选课任务</h2>
+          <h2 id="review-title">{editingDraftId ? "更新草稿任务" : "核对选课任务"}</h2>
           <button type="button" aria-label="返回修改志愿" onClick={() => dialog.current?.close()} disabled={busy}><X size={19} /></button>
         </div>
         <div className={styles.body}>
@@ -211,11 +240,21 @@ export function VolunteerWorkbench({
             {canSchedule ? `${scheduleName(settings!)} · 北京时间 ${campusTime(settings!.fireAt)} 自动提交。`
               : settings?.fireAt ? "开抢时间已过，当前只能保存草稿。" : "开抢时间待定。先保存草稿，公布后到任务中心启用。"}
           </p> : <>
-            <label>检查间隔（毫秒）
-              <input type="number" className="field" min={500} step={1} value={watchIntervalMs || ""} onChange={e => setWatchIntervalMs(Number(e.target.value))} disabled={busy} />
+            <label>检查间隔（毫秒，500–60000）
+              <input type="number" className="field" min={500} max={60000} step={1} value={watchIntervalMs || ""} onChange={e => setWatchIntervalMs(Number(e.target.value))} disabled={busy} />
             </label>
-            <p>{invalidInterval ? "请输入不小于 500 的整数。" : "启用后开始检查余量，有名额时自动尝试选课。"}</p>
+            <div className="segmented" role="group" aria-label="捡漏策略">
+              <button type="button" data-active={watchPolicy === "single_shot"} aria-pressed={watchPolicy === "single_shot"} disabled={busy}
+                onClick={() => setWatchPolicy("single_shot")}>单次触发</button>
+              <button type="button" data-active={watchPolicy === "continuous"} aria-pressed={watchPolicy === "continuous"} disabled={busy}
+                onClick={() => setWatchPolicy("continuous")}>持续捡漏</button>
+            </div>
+            <p>{invalidInterval ? "请输入 500 到 60000 之间的整数。" : watchPolicy === "continuous" ? "触发后未成功的志愿组会自动重新进入捡漏。" : "启用后开始检查余量，首次发现名额后执行一次。"}</p>
           </>}
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={fallbackOnConflict} onChange={e => setFallbackOnConflict(e.target.checked)} disabled={busy} />
+            首选时间冲突时自动尝试同组下一个备选（默认仅满员替补）
+          </label>
           <div>
             <h3>{ranks.size} 个志愿组 · {ticket.length} 个教学班</h3>
             <ol className={styles.summary}>

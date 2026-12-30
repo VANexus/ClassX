@@ -11,44 +11,48 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
+	"socl-x/internal/realtime"
 )
+
+const ClockCacheTTL = 30 * time.Second
 
 type Client struct {
 	sockPath     string
 	http         *http.Client
+	bus          realtime.Bus
 	calibrations singleflight.Group
-	clockMu      sync.Mutex
-	clockTarget  string
-	clockAt      time.Time
-	clock        CalibrationResult
 }
 
-func New(sockPath string) *Client {
+func New(sockPath string, bus realtime.Bus) *Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", sockPath)
 		},
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 16,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     60 * time.Second,
 	}
 	return &Client{
 		sockPath: sockPath,
+		bus:      bus,
 		http:     &http.Client{Transport: tr},
 	}
 }
 
 type HealthResponse struct {
-	OK      bool   `json:"ok"`
-	Engine  string `json:"engine"`
-	Version string `json:"version"`
+	OK         bool   `json:"ok"`
+	Engine     string `json:"engine"`
+	Version    string `json:"version"`
+	ActiveJobs int    `json:"active_jobs"`
+	UptimeMs   int64  `json:"uptime_ms"`
 }
 
 type CalibrationResult struct {
@@ -57,6 +61,20 @@ type CalibrationResult struct {
 	RTTP99Us       uint64  `json:"rtt_p99_us"`
 	JitterUs       uint64  `json:"jitter_us"`
 	Samples        int     `json:"samples"`
+}
+
+func (m CalibrationResult) Offset() time.Duration {
+	return time.Duration(m.ServerOffsetMs * float64(time.Millisecond))
+}
+
+func (m CalibrationResult) Usable() bool {
+	return m.Samples >= 2 &&
+		m.RTTP50Us > 0 &&
+		m.RTTP99Us >= m.RTTP50Us &&
+		m.RTTP99Us <= 250_000 &&
+		!math.IsNaN(m.ServerOffsetMs) &&
+		!math.IsInf(m.ServerOffsetMs, 0) &&
+		math.Abs(m.ServerOffsetMs) <= 30_000
 }
 
 type TargetCandidate struct {
@@ -76,6 +94,7 @@ type ExecuteJobRequest struct {
 	RequireCalibration  bool          `json:"require_calibration"`
 	BatchID             string        `json:"batch_id"`
 	JobID               string        `json:"job_id"`
+	RunID               string        `json:"run_id"`
 	BaseURL             string        `json:"base_url"`
 	JSESSIONID          string        `json:"jsessionid"`
 	FireAtUnixMs        int64         `json:"fire_at_unix_ms"`
@@ -83,12 +102,24 @@ type ExecuteJobRequest struct {
 	WaveIntervalMs      uint64        `json:"wave_interval_ms"`
 	MaxWaves            int           `json:"max_waves"`
 	MaxConcurrentGroups int           `json:"max_concurrent_groups"`
+	FallbackOnConflict  bool          `json:"fallback_on_conflict"`
 	ServerOffsetMs      float64       `json:"server_offset_ms"`
 	RTTP50Us            uint64        `json:"rtt_p50_us"`
 	Groups              []TargetGroup `json:"groups"`
 }
 
+type JobStatusResponse struct {
+	JobID          string  `json:"job_id"`
+	RunID          string  `json:"run_id"`
+	State          string  `json:"state"`
+	LastSeq        uint64  `json:"last_seq"`
+	FinishedStatus *string `json:"finished_status"`
+	Acked          bool    `json:"acked"`
+	CreatedAtMs    int64   `json:"created_at_ms"`
+}
+
 type ExecutionEvent struct {
+	Seq            uint64  `json:"seq"`
 	Type           string  `json:"type"`
 	JobID          string  `json:"job_id"`
 	GroupKey       string  `json:"group_key,omitempty"`
@@ -111,8 +142,15 @@ type ExecutionEvent struct {
 	AtUnixMs       int64   `json:"at_unix_ms"`
 }
 
+var (
+	ErrStreamIncomplete = errors.New("engine event stream ended before job_finished")
+	ErrNotFound         = errors.New("engine job not found")
+)
+
 func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://engine/health", nil)
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://engine/health", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -132,13 +170,14 @@ func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
 }
 
 func (c *Client) Calibrate(ctx context.Context, targetURL string, samples int) (*CalibrationResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Generous 10s ceiling covers up to 54 HEAD probes when |offset| > 5s.
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	payload, _ := json.Marshal(map[string]any{
 		"target_url": targetURL,
 		"samples":    samples,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/calibrate", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://engine/v3/calibrate", bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -156,45 +195,59 @@ func (c *Client) Calibrate(ctx context.Context, targetURL string, samples int) (
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	if !out.usable() {
+	if !out.Usable() {
 		return nil, errors.New("校时样本不可靠")
 	}
-	c.clockMu.Lock()
-	c.clockTarget, c.clockAt, c.clock = targetURL, time.Now(), out
-	c.clockMu.Unlock()
+	if c.bus != nil {
+		_ = c.bus.SetClockCache(context.WithoutCancel(ctx), targetURL, realtime.ClockSample{
+			ServerOffsetMs: out.ServerOffsetMs,
+			RTTP50Us:       out.RTTP50Us,
+			RTTP99Us:       out.RTTP99Us,
+			JitterUs:       out.JitterUs,
+			Samples:        out.Samples,
+		}, ClockCacheTTL)
+	}
 	return &out, nil
 }
 
-func (c *Client) recentClock(target string) CalibrationResult {
-	c.clockMu.Lock()
-	defer c.clockMu.Unlock()
-	if target == c.clockTarget && time.Since(c.clockAt) < 30*time.Second {
-		return c.clock
+// CachedClock returns a recent Redis-cached calibration if available and usable.
+func (c *Client) CachedClock(ctx context.Context, target string) (CalibrationResult, bool) {
+	if c.bus == nil {
+		return CalibrationResult{}, false
 	}
-	return CalibrationResult{}
+	s, ok, err := c.bus.GetClockCache(ctx, target)
+	if err != nil || !ok {
+		return CalibrationResult{}, false
+	}
+	res := CalibrationResult{
+		ServerOffsetMs: s.ServerOffsetMs,
+		RTTP50Us:       s.RTTP50Us,
+		RTTP99Us:       s.RTTP99Us,
+		JitterUs:       s.JitterUs,
+		Samples:        s.Samples,
+	}
+	return res, res.Usable()
 }
 
-func (m CalibrationResult) Offset() time.Duration {
-	return time.Duration(m.ServerOffsetMs * float64(time.Millisecond))
-}
-
-func (c *Client) ClockOffset(target string) time.Duration {
-	return c.recentClock(target).Offset()
-}
-
-func (m CalibrationResult) usable() bool {
-	return m.Samples >= 2 && m.RTTP50Us > 0 && m.RTTP99Us >= m.RTTP50Us && m.RTTP99Us <= 250000 && math.Abs(m.ServerOffsetMs) <= 30000
-}
-
-// FreshClock coalesces jobs for the same school. A zero offset is a valid
-// result only when it came from a successful, recent measurement.
-func (c *Client) FreshClock(ctx context.Context, target string) (CalibrationResult, error) {
-	result := c.calibrations.DoChan(target, func() (any, error) {
-		if recent := c.recentClock(target); recent.usable() {
+// FreshClock coalesces calibrations per target URL. Setting forceRefresh=true bypasses
+// cached samples (used by Phase 2 T-12s preflight verification).
+func (c *Client) FreshClock(ctx context.Context, target string, forceRefresh bool) (CalibrationResult, error) {
+	if !forceRefresh {
+		if recent, ok := c.CachedClock(ctx, target); ok {
 			return recent, nil
 		}
-		// One cancelled job must not cancel calibration for other users.
-		probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 17*time.Second)
+	}
+	key := target
+	if forceRefresh {
+		key = target + ":fresh"
+	}
+	result := c.calibrations.DoChan(key, func() (any, error) {
+		if !forceRefresh {
+			if recent, ok := c.CachedClock(context.WithoutCancel(ctx), target); ok {
+				return recent, nil
+			}
+		}
+		probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 		defer cancel()
 		for attempt := 0; attempt < 3; attempt++ {
 			if attempt > 0 {
@@ -221,15 +274,37 @@ func (c *Client) FreshClock(ctx context.Context, target string) (CalibrationResu
 	}
 }
 
+func (c *Client) Warm(ctx context.Context, jobID, baseURL string, count int) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	defer cancel()
+	data, _ := json.Marshal(map[string]any{"job_id": jobID, "base_url": baseURL, "count": count})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://engine/v3/jobs/warm", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("engine warm returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func (c *Client) ExecuteJob(ctx context.Context, job ExecuteJobRequest) error {
-	if job.RequireCalibration && (job.RTTP50Us == 0 || job.RTTP50Us > 250000 || math.Abs(job.ServerOffsetMs) > 30000) {
+	if job.RequireCalibration && (job.RTTP50Us == 0 || job.RTTP50Us > 250_000 || math.Abs(job.ServerOffsetMs) > 30_000) {
 		return errors.New("缺少可靠教务校时结果，定时任务未提交")
 	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	payload, err := json.Marshal(job)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/v2/jobs/execute", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://engine/v3/jobs/execute", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -245,8 +320,39 @@ func (c *Client) ExecuteJob(ctx context.Context, job ExecuteJobRequest) error {
 	return nil
 }
 
-func (c *Client) CancelJob(ctx context.Context, jobID string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/jobs/"+jobID+"/cancel", nil)
+func (c *Client) GetJobStatus(ctx context.Context, jobID string) (*JobStatusResponse, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://engine/v3/jobs/"+jobID, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("engine status HTTP %d", resp.StatusCode)
+	}
+	var out JobStatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CancelJob(ctx context.Context, jobID, runID string) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	target := "http://engine/v3/jobs/" + url.PathEscape(jobID) + "/cancel"
+	if runID != "" {
+		target += "?run_id=" + url.QueryEscape(runID)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, target, nil)
 	if err != nil {
 		return err
 	}
@@ -255,11 +361,36 @@ func (c *Client) CancelJob(ctx context.Context, jobID string) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("engine cancel HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 
-func (c *Client) StreamEvents(ctx context.Context, jobID string, onEvent func(ExecutionEvent)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://engine/events/"+jobID, nil)
+func (c *Client) AckJob(ctx context.Context, jobID string) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://engine/v3/jobs/"+jobID+"/ack", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("engine ack HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (c *Client) StreamEvents(ctx context.Context, jobID string, afterSeq uint64, onEvent func(ExecutionEvent) error) error {
+	urlStr := "http://engine/v3/jobs/" + jobID + "/events?after_seq=" + strconv.FormatUint(afterSeq, 10)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
 		return err
 	}
@@ -269,12 +400,16 @@ func (c *Client) StreamEvents(ctx context.Context, jobID string, onEvent func(Ex
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("events stream status %d", resp.StatusCode)
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	sawFinish := false
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -288,32 +423,19 @@ func (c *Client) StreamEvents(ctx context.Context, jobID string, onEvent func(Ex
 		if err := json.Unmarshal([]byte(raw), &evt); err != nil {
 			continue
 		}
-		onEvent(evt)
+		if err := onEvent(evt); err != nil {
+			return err
+		}
 		if evt.Type == "job_finished" {
+			sawFinish = true
 			return nil
 		}
 	}
-	return scanner.Err()
-}
-
-// Warm starts a connection only. Selection parameters and credentials are
-// handed to the engine separately, after all required checks.
-func (c *Client) Warm(ctx context.Context, jobID, base string) error {
-	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	data, _ := json.Marshal(map[string]string{"job_id": jobID, "base_url": base})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://engine/v2/jobs/warm", bytes.NewReader(data))
-	if err != nil {
+	if err := scanner.Err(); err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 204 {
-		return errors.New("连接预热未完成")
+	if !sawFinish {
+		return ErrStreamIncomplete
 	}
 	return nil
 }

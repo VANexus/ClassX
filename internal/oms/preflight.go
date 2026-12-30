@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"time"
 
+	"socl-x/internal/auth"
+	"socl-x/internal/clock"
 	"socl-x/internal/engineclient"
 	"socl-x/internal/jwxt"
 )
 
-// A late-published entry can become usable between the session check and
-// opening. Reserve the final 25ms for the opening probe, even if a read hangs.
 func probeRound(ctx context.Context, opens time.Time, lookup func(context.Context) (string, error)) (string, error) {
 	if !time.Now().Before(opens) {
 		return lookup(ctx)
@@ -25,9 +25,7 @@ func probeRound(ctx context.Context, opens time.Time, lookup func(context.Contex
 	return id, err
 }
 
-// The cutoff is anchored to the corrected opening, including across login
-// renewal. All retries are read-only. A rate limit or ambiguous list stops us.
-func (p *roundPacer) waitForRound(ctx context.Context, opens time.Time, key roundKey, lookup func(context.Context) (string, error)) (string, error) {
+func (p *roundPacer) waitForRound(ctx context.Context, opens time.Time, key roundKey, lookup func(context.Context) (string, error), onRecord func(stage, detail string, started time.Time)) (string, error) {
 	deadline := opens.Add(2 * time.Minute)
 	probe, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -36,6 +34,7 @@ func (p *roundPacer) waitForRound(ctx context.Context, opens time.Time, key roun
 	ready := group.ready
 	var failures, n int
 	var notified, checkedOpening bool
+
 	for probe.Err() == nil {
 		if left := time.Until(opens); left > 0 && left < 40*time.Millisecond {
 			if waitFor(probe, left) != nil {
@@ -45,11 +44,9 @@ func (p *roundPacer) waitForRound(ctx context.Context, opens time.Time, key roun
 		started := time.Now()
 		elapsed := started.Sub(opens)
 		inWindow := elapsed >= -quickWindow && elapsed < quickWindow
-		// Preserve one ordinary per-account check at opening. All extra
-		// checks share the process-wide budget, except a one-off wake-up.
 		atOpening := elapsed >= 0 && !checkedOpening
 		extra := inWindow && !atOpening && !notified
-		if extra && !p.take(started) {
+		if extra && !p.take(key, started) {
 			var err error
 			notified, err = waitForNotice(probe, nextRoundProbe(opens, started, time.Now()), ready)
 			if err != nil {
@@ -72,7 +69,7 @@ func (p *roundPacer) waitForRound(ctx context.Context, opens time.Time, key roun
 		} else if errors.Is(err, jwxt.ErrPortalTemporary) && extra {
 			cooldown = time.Now().Add(time.Second)
 		}
-		p.finish(extra, cooldown)
+		p.finish(key, extra, cooldown)
 		if probe.Err() != nil {
 			break
 		}
@@ -82,11 +79,15 @@ func (p *roundPacer) waitForRound(ctx context.Context, opens time.Time, key roun
 			if lead := time.Until(opens); lead > 0 {
 				detail += fmt.Sprintf(" · 提前 %d ms 锁定", lead.Milliseconds())
 			}
-			record(ctx, "batch_ready", detail, started)
+			if onRecord != nil {
+				onRecord("batch_ready", detail, started)
+			}
 			return id, nil
 		}
 		if !errors.Is(err, jwxt.ErrNoRound) && !errors.Is(err, jwxt.ErrPortalTemporary) {
-			record(ctx, "batch_stop", "批次检查终止，未提交", started)
+			if onRecord != nil {
+				onRecord("batch_stop", "批次检查终止，未提交", started)
+			}
 			return "", err
 		}
 		pause := time.Second
@@ -98,7 +99,9 @@ func (p *roundPacer) waitForRound(ctx context.Context, opens time.Time, key roun
 		} else {
 			failures = 0
 		}
-		record(ctx, "batch_check", fmt.Sprintf("第 %d 次 · %s", n, detail), started)
+		if onRecord != nil {
+			onRecord("batch_check", fmt.Sprintf("第 %d 次 · %s", n, detail), started)
+		}
 		if failures == 0 {
 			pause = nextRoundProbe(opens, started, time.Now())
 			if last := time.Until(deadline) - 150*time.Millisecond; last > 0 && pause > last {
@@ -136,7 +139,7 @@ func waitFor(ctx context.Context, d time.Duration) error {
 
 func (m *Manager) checkedSession(ctx context.Context, userID string) (string, error) {
 	cookie, err := m.sessions.Ensure(ctx, userID)
-	if err == nil || errors.Is(err, jwxt.ErrRebind) || errors.Is(err, jwxt.ErrSession) {
+	if err == nil || errors.Is(err, auth.ErrRebindRequired) || errors.Is(err, auth.ErrPortalSession) || errors.Is(err, jwxt.ErrSession) {
 		return cookie, err
 	}
 	if e := waitFor(ctx, time.Second); e != nil {
@@ -145,60 +148,65 @@ func (m *Manager) checkedSession(ctx context.Context, userID string) (string, er
 	return m.sessions.Ensure(ctx, userID)
 }
 
-// Check both dependencies during preparation, then check the live session
-// again close to the school deadline. Never hand an unchecked clock to Rust.
-func (m *Manager) scheduledChecks(ctx context.Context, userID string, at time.Time) (string, engineclient.CalibrationResult, error) {
+// scheduledChecks runs Phase 1 (T-40s) and forces a fresh Phase 2 calibration (T-12s)
+// using the explicit CampusFrame so cached samples never swallow the second check.
+func (m *Manager) scheduledChecks(ctx context.Context, userID string, campusAt time.Time) (string, engineclient.CalibrationResult, error) {
 	type sample struct {
 		clock engineclient.CalibrationResult
 		err   error
 	}
-	var clock engineclient.CalibrationResult
+	var cal engineclient.CalibrationResult
 	retried, final := false, false
+	baseURL := m.portal.BaseURLString()
+
 	for {
-		started := time.Now()
+		started := m.clk.Now()
 		ready := make(chan sample, 1)
+		forceFresh := final
 		go func() {
-			c, e := m.engine.FreshClock(ctx, m.jwxt.BaseURL)
+			c, e := m.engine.FreshClock(ctx, baseURL, forceFresh)
 			ready <- sample{c, e}
 		}()
 		cookie, err := m.checkedSession(ctx, userID)
 		if err == nil {
-			record(ctx, "login", "教务登录有效", started)
+			_ = m.record(ctx, "login", "教务登录有效", started)
 		} else {
-			record(ctx, "login_failed", "教务登录检查未通过", started)
+			_ = m.record(ctx, "login_failed", "教务登录检查未通过", started)
 		}
 		if ctx.Err() != nil {
-			return "", clock, ctx.Err()
+			return "", cal, ctx.Err()
 		}
-		if errors.Is(err, jwxt.ErrRebind) || errors.Is(err, jwxt.ErrSession) {
-			return "", clock, err
+		if errors.Is(err, auth.ErrRebindRequired) || errors.Is(err, auth.ErrPortalSession) || errors.Is(err, jwxt.ErrSession) {
+			return "", cal, err
 		}
 		result := <-ready
 		if result.err != nil {
 			err = result.err
 		}
 		if err != nil {
-			// Allow one last preflight after a temporary outage when there
-			// is still time. A failed probe never authorizes a submission.
-			if !retried && !final && time.Until(at) > 20*time.Second {
+			frame := clock.CampusFrame{OffsetMs: cal.ServerOffsetMs}
+			remaining := frame.RemainingCampus(m.clk, campusAt)
+			if !retried && !final && remaining > 20*time.Second {
 				retried = true
 				if e := waitFor(ctx, 4*time.Second); e != nil {
-					return "", clock, e
+					return "", cal, e
 				}
 				continue
 			}
-			return "", clock, err
+			return "", cal, err
 		}
-		clock = result.clock
-		record(ctx, "clock", fmt.Sprintf("教务偏移 %.1f ms · RTT %d µs", clock.ServerOffsetMs, clock.RTTP50Us), started)
-		m.hub.Publish(userID, "clock_sample", clock)
-		delay := time.Until(at) - clock.Offset() - 12*time.Second
+		cal = result.clock
+		_ = m.record(ctx, "clock", fmt.Sprintf("教务偏移 %.1f ms · RTT %d µs", cal.ServerOffsetMs, cal.RTTP50Us), started)
+		m.publish(ctx, userID, "clock_sample", cal)
+
+		frame := clock.CampusFrame{OffsetMs: cal.ServerOffsetMs}
+		delay := frame.RemainingCampus(m.clk, campusAt) - 12*time.Second
 		if final || delay <= 0 {
-			return cookie, clock, nil
+			return cookie, cal, nil
 		}
 		final = true
 		if err = waitFor(ctx, delay); err != nil {
-			return "", clock, err
+			return "", cal, err
 		}
 	}
 }

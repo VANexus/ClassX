@@ -6,6 +6,11 @@ const nextConfig: NextConfig = {
   basePath: process.env.NEXT_PUBLIC_BASE_PATH ?? "",
   cacheComponents: true,
   partialPrefetching: true,
+  experimental: {
+    serverActions: {
+      bodySizeLimit: "16mb",
+    },
+  },
   async rewrites() {
     const goApiBase = process.env.GO_API_BASE ?? "http://127.0.0.1:8080";
     return [

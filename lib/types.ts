@@ -10,13 +10,137 @@ export type User = {
 export type JwxtStatus = {
   userId?: string;
   studentNo: string;
-  status: "active" | "expired" | "disconnected";
+  status: "active" | "expired" | "disconnected" | "rebind_required";
   lastVerifiedAt: number;
   lastError: string;
 };
 
+export type ReputationBadge = {
+  entryId: string;
+  matchLevel: "exact" | "teacher_only" | "course_only" | "none";
+  tier: "red" | "neutral" | "black" | "unrated";
+  score?: number;
+  lowSample?: boolean;
+  sampleCount?: number;
+  attendanceTag?: string;
+  examTag?: string;
+  gradingTag?: string;
+  teacherBlackWarning?: boolean;
+  matchNote?: string;
+};
+
+export type ReputationPayload = {
+  board: string;
+  courseName: string;
+  teacherName: string;
+  score: number | null;
+  statsSummary: string;
+  campus: string;
+  reasons: string;
+  attendance: string;
+  examMode: string;
+  grading: string;
+  notes?: string;
+  sourceTag?: string;
+};
+
+export type ReputationDetail = {
+  entryId: string;
+  tier: "red" | "neutral" | "black" | "unrated";
+  lowSample: boolean;
+  sampleCount: number;
+  attendanceTag?: string;
+  examTag?: string;
+  gradingTag?: string;
+  teacherBlackWarning?: boolean;
+  otherTeacherCount?: number;
+  updatedAt: number;
+  payload: ReputationPayload;
+};
+
+export type AdminReputationEntry = {
+  entryId: string;
+  status: "active" | "hidden" | "deleted";
+  manualEdited: boolean;
+  tier: "red" | "neutral" | "black" | "unrated";
+  lowSample: boolean;
+  sampleCount: number;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+  updatedBy: string;
+  payload: ReputationPayload;
+};
+
+export type ReputationStats = {
+  total: number;
+  active: number;
+  hidden: number;
+  red: number;
+  neutral: number;
+  black: number;
+  unrated: number;
+  manualCount: number;
+};
+
+export type ReputationAlias = {
+  aliasId: string;
+  kind: "course" | "teacher";
+  from: string;
+  to: string;
+  note?: string;
+  updatedAt: number;
+  updatedBy: string;
+};
+
+export type ReputationAuditLog = {
+  logId: string;
+  entryId: string;
+  action: string;
+  actorId: string;
+  actorName: string;
+  summary: string;
+  atMs: number;
+};
+
+export type ImportDiffItem = {
+  kind: "added" | "changed" | "manual_conflict" | "unchanged";
+  entryId?: string;
+  courseName: string;
+  teacherName: string;
+  oldScore?: number;
+  newScore?: number;
+  changedFields?: string[];
+};
+
+export type ImportPreview = {
+  previewToken: string;
+  totalRows: number;
+  addedCount: number;
+  changedCount: number;
+  conflictCount: number;
+  unchangedCount: number;
+  invalidRows?: string[];
+  items: ImportDiffItem[];
+  expiresAt: number;
+};
+
+export type CoursePlanTag = {
+  kind:
+    | "overdue"
+    | "current_term"
+    | "sub_module_required"
+    | "module_gap"
+    | "completed"
+    | "already_enrolled"
+    | "none";
+  label: string;
+  priority: number;
+  module?: string;
+};
+
 export type Course = {
-  id: string;
+  classId: string;
   category: string;
   endpoint: string;
   courseCode: string;
@@ -26,13 +150,139 @@ export type Course = {
   room: string;
   campus?: string;
   credits?: string;
+  creditsNum?: number;
   module?: string;
   courseType?: string;
   capacity: number;
   seats: number;
   conflictText: string;
-  classId: string;
   observedAt: number;
+  reputation?: ReputationBadge;
+  planTag?: CoursePlanTag;
+};
+
+export type AcademicPrefs = {
+  userId?: string;
+  currentSemester: number;
+  campus: string;
+  targetCredits: number;
+  noEarlyMorning: boolean;
+  avoidBlack: boolean;
+  preferCompact: boolean;
+  includeFullForWatch: boolean;
+  minorActive: boolean;
+  strategy: "gap_first" | "reputation_first" | "compact_no_morning";
+  updatedAt?: number;
+};
+
+export type ModuleGap = {
+  key: string;
+  label: string;
+  required: number;
+  earned: number;
+  inProgress: number;
+  gap: number;
+};
+
+export type SubModuleGap = {
+  parentCategory: string;
+  module: string;
+  minCredits: number;
+  earned: number;
+  inProgress: number;
+  gap: number;
+  satisfied: boolean;
+};
+
+export type DiagnosedCourse = {
+  category: string;
+  nature: string;
+  module: string;
+  courseCode: string;
+  courseName: string;
+  credits: number;
+  suggestedSemesters: number[];
+  status: "completed" | "enrolled_now" | "overdue" | "current_term_due" | "upcoming";
+  earnedCredits: number;
+  minorApplicable: boolean;
+  examMode: string;
+};
+
+export type SnapshotSummary = {
+  snapshotId: string;
+  selectionTerm: string;
+  source: string;
+  earnedTotal: number;
+  deltaFromPrev?: number;
+  fetchedAt: number;
+  lastCheckedAt: number;
+};
+
+export type CurriculumDiagnostic = {
+  hasPlan: boolean;
+  planTitle: string;
+  college: string;
+  selectionTerm: string;
+  inferredSemester: number;
+  activeSemester: number;
+  inferredCampus: string;
+  activeCampus: string;
+  totalRequired: number;
+  totalEarned: number;
+  totalInProgress: number;
+  totalGap: number;
+  moduleGaps: ModuleGap[];
+  subModuleGaps: SubModuleGap[];
+  courses: DiagnosedCourse[];
+  snapshots: SnapshotSummary[];
+  cache: {
+    templateFetchedAt: number;
+    templateExpiresAt: number;
+    progressFetchedAt: number;
+    progressCheckedAt: number;
+    progressSource: string;
+    degradedReason?: string;
+  };
+};
+
+export type RecommendedBackup = {
+  classId: string;
+  endpoint: string;
+  teacher: string;
+  scheduleRaw: string;
+  seats: number;
+  score?: number;
+  tier?: string;
+};
+
+export type RecommendedItem = {
+  classId: string;
+  endpoint: string;
+  courseCode: string;
+  courseName: string;
+  teacher: string;
+  scheduleRaw: string;
+  room: string;
+  campus: string;
+  creditsNum: number;
+  module: string;
+  seats: number;
+  capacity: number;
+  reason: string;
+  planTag: CoursePlanTag;
+  reputation?: ReputationBadge;
+  backups?: RecommendedBackup[];
+};
+
+export type RecommendedPlan = {
+  strategy: "gap_first" | "reputation_first" | "compact_no_morning";
+  title: string;
+  description: string;
+  totalCredits: number;
+  avgScore: number;
+  earlyCount: number;
+  gapCovered: number;
+  items: RecommendedItem[];
 };
 
 export type ConflictPair = {
@@ -42,6 +292,18 @@ export type ConflictPair = {
   bName: string;
   reason: string;
 };
+
+export type JobStatus =
+  | "draft"
+  | "armed"
+  | "running_preflight"
+  | "running_dispatched"
+  | "reconciling"
+  | "succeeded"
+  | "partial"
+  | "failed"
+  | "cancelled"
+  | "archived";
 
 export type JobTarget = {
   id: string;
@@ -54,6 +316,7 @@ export type JobTarget = {
   teacher: string;
   scheduleRaw: string;
   status: "pending" | "submitted" | "skipped" | "failed";
+  reconcileLevel?: "" | "exact_class_id" | "fallback_course_schedule" | "unconfirmed";
   lastError: string;
 };
 
@@ -62,13 +325,19 @@ export type Job = {
   id: string;
   name: string;
   mode: "scheduled" | "watch";
+  watchPolicy?: "single_shot" | "continuous";
+  fallbackOnConflict?: boolean;
   fireAt: number;
   leadMs: number;
   waveIntervalMs: number;
   maxWaves: number;
   maxConcurrentGroups: number;
   watchIntervalMs: number;
-  status: "draft" | "armed" | "running" | "succeeded" | "partial" | "failed" | "cancelled";
+  status: JobStatus;
+  runId?: string;
+  dispatchedAt?: number;
+  lastEngineSeq?: number;
+  archived?: boolean;
   lastError: string;
   createdAt: number;
   targets?: JobTarget[];
@@ -77,6 +346,8 @@ export type Job = {
 export type Attempt = {
   id?: number;
   jobId?: string;
+  runId?: string;
+  engineSeq?: number;
   targetId?: string;
   groupKey?: string;
   classId?: string;
@@ -98,6 +369,7 @@ export type CalibrationResult = {
 };
 
 export type TelemetryEvent = {
+  id?: string;
   type: string;
   atUnixMs: number;
   payload?: Record<string, unknown>;
@@ -107,7 +379,7 @@ export type JobEvent = {
   id: number;
   jobId: string;
   runId: string;
-  source: "scheduled" | "manual" | "watch";
+  source: "scheduled" | "manual" | "watch" | "recovery";
   stage: string;
   detail: string;
   atMs: number;
@@ -115,6 +387,7 @@ export type JobEvent = {
 };
 
 export type GlobalSettings = {
+  selectionTerm?: string;
   roundNumber: number;
   autoNext: boolean;
   fireMode: "auto" | "manual";
@@ -128,5 +401,58 @@ export type GlobalSettings = {
   catalogSyncedAt: number;
 };
 
-export type EnrolledCourse = Pick<Course, "classId" | "courseCode" | "courseName" | "teacher" | "room" | "scheduleRaw">;
-export type PersonalTimetable = { courses: EnrolledCourse[]; syncedAt: number };
+export type ReadyStatus = {
+  ok: boolean;
+  postgres: string;
+  redis: string;
+  engine: string;
+  mongo: string;
+};
+
+export type InviteCode = {
+  code: string;
+  maxUses: number;
+  usedCount: number;
+  expiresAt: number;
+  note: string;
+};
+
+export type AdminUser = User & {
+  jwxtStatus: string;
+  armedJobs: number;
+};
+
+export type PersonalCourse = {
+  classId: string;
+  courseCode: string;
+  courseName: string;
+  teacher: string;
+  scheduleRaw: string;
+  room: string;
+  credits?: string;
+  creditsNum?: number;
+};
+
+export type EnrolledCourse = Pick<
+  Course,
+  "classId" | "courseCode" | "courseName" | "teacher" | "room" | "scheduleRaw"
+> & { credits?: string; creditsNum?: number };
+
+export type PersonalTimetable = {
+  courses: EnrolledCourse[];
+  syncedAt: number;
+};
+
+export type JobDossier = {
+  jobId: string;
+  userId: string;
+  runId: string;
+  name: string;
+  mode: string;
+  status: JobStatus;
+  lastError: string;
+  targets?: JobTarget[];
+  attempts?: Attempt[];
+  events?: JobEvent[];
+  archivedAt: number;
+};

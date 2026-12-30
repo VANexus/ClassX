@@ -32,11 +32,14 @@ fn classify_body(body: &str) -> (Outcome, &'static str) {
             "重新登录",
             "登录超时",
             "登录失效",
+            "会话已过期",
         ]
         .iter()
         .any(|s| body.contains(s))
         {
             (AuthExpired, "教务会话失效")
+        } else if body.contains("非法访问") {
+            (RateLimited, "访问受限，已停止提交")
         } else {
             (InvalidResponse, "无法识别教务响应，请核对已选课表")
         };
@@ -47,10 +50,10 @@ fn classify_body(body: &str) -> (Outcome, &'static str) {
         .or(reply.msg)
         .unwrap_or_default();
     let has = |words: &[&str]| words.iter().any(|w| msg.contains(w));
-    if has(&["登录", "会话失效", "会话过期"]) {
+    if has(&["登录", "会话失效", "会话过期", "会话已过期"]) {
         return (AuthExpired, "教务会话失效");
     }
-    if has(&["频繁", "限流"]) {
+    if has(&["频繁", "限流", "非法访问"]) {
         return (RateLimited, "请求受限，已停止提交");
     }
     if reply.success == Some(serde_json::Value::Bool(true)) {

@@ -1,11 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import type { TelemetryEvent } from "./types";
-
 // Next adds basePath to Link and router navigation, but not browser requests.
 export function apiUrl(path: string) {
   return (process.env.NEXT_PUBLIC_BASE_PATH ?? "") + path;
+}
+
+let onUnauthorized: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  onUnauthorized = fn;
 }
 
 export async function apiFetch<T = unknown>(
@@ -29,6 +32,9 @@ export async function apiFetch<T = unknown>(
     data = { message: text };
   }
   if (!res.ok) {
+    if (res.status === 401 && onUnauthorized && !path.startsWith("/api/auth/")) {
+      onUnauthorized();
+    }
     const errMsg =
       (data as { error?: string; message?: string } | null)?.error ??
       (data as { message?: string } | null)?.message ??
@@ -38,34 +44,4 @@ export async function apiFetch<T = unknown>(
     throw err;
   }
   return data as T;
-}
-
-export function useTelemetryStream(enabled: boolean) {
-  const [events, setEvents] = useState<TelemetryEvent[]>([]);
-  const [connected, setConnected] = useState(false);
-
-  useEffect(() => {
-    if (!enabled) return;
-    const es = new EventSource(apiUrl("/api/stream"), { withCredentials: true });
-    es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
-    es.onmessage = (msg) => {
-      try {
-        const parsed = JSON.parse(msg.data) as TelemetryEvent;
-        if (parsed.type === "connected") {
-          setConnected(true);
-          return;
-        }
-        setEvents((prev) => [parsed, ...prev].slice(0, 120));
-      } catch {
-        // ignore malformed heartbeat
-      }
-    };
-    return () => {
-      es.close();
-      setConnected(false);
-    };
-  }, [enabled]);
-
-  return { events, connected };
 }

@@ -8,69 +8,155 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"socl-x/internal/auth"
+	"socl-x/internal/clock"
 	"socl-x/internal/engineclient"
 	"socl-x/internal/jwxt"
 	"socl-x/internal/store"
-	"socl-x/internal/telemetry"
+)
+
+const (
+	scheduledLeadTrigger = 40 * time.Second
+	scheduledUnknownLead = 55 * time.Second
+	scheduledMaxOverdue  = 10 * time.Minute
 )
 
 type Manager struct {
-	store    *store.Store
-	vault    *auth.Vault
-	jwxt     *jwxt.Client
-	engine   *engineclient.Client
-	hub      *telemetry.Hub
-	sessions *jwxt.KeepAlive
+	store    StorePort
+	portal   PortalPort
+	engine   EnginePort
+	sessions SessionPort
+	bus      BusPort
+	clk      clock.Clock
 
-	mu         sync.Mutex
-	activeRuns map[string]context.CancelFunc
-	lastSeats  map[string]int
-	batchSlots chan struct{}
-	rounds     roundPacer
+	mu             sync.Mutex
+	activeRuns     map[string]context.CancelFunc
+	lastSeats      map[string]int
+	lastWatchPoll  map[string]time.Time
+	roundSlots     chan struct{}
+	candidateSlots chan struct{}
+	rounds         roundPacer
+	wg             sync.WaitGroup
+	baseCtx        context.Context
 }
 
-func NewManager(s *store.Store, v *auth.Vault, j *jwxt.Client, e *engineclient.Client, h *telemetry.Hub) *Manager {
+func NewManager(
+	s StorePort,
+	portal PortalPort,
+	engine EnginePort,
+	sessions SessionPort,
+	bus BusPort,
+	clk clock.Clock,
+) *Manager {
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
 	return &Manager{
-		store:      s,
-		vault:      v,
-		jwxt:       j,
-		engine:     e,
-		hub:        h,
-		sessions:   jwxt.NewKeepAlive(s, v, j, h),
-		activeRuns: make(map[string]context.CancelFunc),
-		lastSeats:  make(map[string]int),
-		batchSlots: make(chan struct{}, 8),
+		store:          s,
+		portal:         portal,
+		engine:         engine,
+		sessions:       sessions,
+		bus:            bus,
+		clk:            clk,
+		activeRuns:     make(map[string]context.CancelFunc),
+		lastSeats:      make(map[string]int),
+		lastWatchPoll:  make(map[string]time.Time),
+		roundSlots:     make(chan struct{}, 8),
+		candidateSlots: make(chan struct{}, 8),
+		baseCtx:        context.Background(),
 	}
 }
 
+// RecoverOrphans runs at startup before HTTP accepts traffic.
+// Pre-dispatch orphans become failed; dispatched orphans reattach to /v3 events or reconcile.
+// It NEVER replays a POST submission.
+func (m *Manager) RecoverOrphans(ctx context.Context) error {
+	nowMs := m.clk.NowUnixMs()
+	_, err := m.store.RecoverPreflightOrphans(ctx, nowMs)
+	if err != nil {
+		return err
+	}
+	dispatched, err := m.store.ListDispatchedOrphans(ctx)
+	if err != nil {
+		return err
+	}
+	for _, job := range dispatched {
+		m.reattachOrReconcile(ctx, job)
+	}
+	return nil
+}
+
+func (m *Manager) reattachOrReconcile(ctx context.Context, job store.Job) {
+	status, err := m.engine.GetJobStatus(ctx, job.ID)
+	if err == nil && status.RunID == job.RunID {
+		runCtx, cancel := context.WithCancel(ctx)
+		m.mu.Lock()
+		if _, exists := m.activeRuns[job.ID]; exists {
+			m.mu.Unlock()
+			cancel()
+			return
+		}
+		m.activeRuns[job.ID] = cancel
+		m.mu.Unlock()
+		m.wg.Go(func() {
+			defer func() {
+				cancel()
+				m.mu.Lock()
+				delete(m.activeRuns, job.ID)
+				m.mu.Unlock()
+			}()
+			auditCtx := startAudit(runCtx, job, "recovery")
+			cookie, _ := m.sessions.Ensure(auditCtx, job.UserID)
+			m.ingestAndFinalize(auditCtx, job, cookie, "", job.LastEngineSeq, true)
+		})
+		return
+	}
+	// Engine restarted or evicted the job; mark uncertain targets for read-only reconciliation.
+	verify := make(map[string]store.JobTarget)
+	for _, t := range job.Targets {
+		if t.Status != store.TargetSkipped {
+			verify[t.ID] = t
+		}
+	}
+	auditCtx := startAudit(ctx, job, "recovery")
+	cookie, _ := m.sessions.Ensure(auditCtx, job.UserID)
+	m.reconcileAndPersist(auditCtx, job, cookie, "", verify, store.JobFailed)
+	m.enqueueJobDossier(auditCtx, job.UserID, job.ID)
+}
+
 func (m *Manager) Run(ctx context.Context) {
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
+	m.mu.Lock()
+	m.baseCtx = ctx
+	m.mu.Unlock()
+
+	var tickerWG sync.WaitGroup
+	tickerWG.Go(func() {
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-t.C:
 				m.tickScheduled(ctx)
 			}
 		}
 	})
-	wg.Go(func() {
-		ticker := time.NewTicker(1500 * time.Millisecond)
-		defer ticker.Stop()
+	tickerWG.Go(func() {
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-t.C:
 				m.tickWatch(ctx)
 			}
 		}
 	})
-	wg.Wait()
+	tickerWG.Wait()
+	m.wg.Wait()
 }
 
 func (m *Manager) tickScheduled(ctx context.Context) {
@@ -78,77 +164,32 @@ func (m *Manager) tickScheduled(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	now := time.Now().UnixMilli()
+	baseURL := m.portal.BaseURLString()
+	frame := clock.CampusFrame{}
+	lead := scheduledUnknownLead
+	if cal, ok := m.engine.CachedClock(ctx, baseURL); ok {
+		frame = clock.CampusFrame{OffsetMs: cal.ServerOffsetMs}
+		lead = scheduledLeadTrigger
+	}
 	for _, job := range jobs {
 		if job.Mode != "scheduled" || job.FireAt <= 0 {
 			continue
 		}
-		// Hand off to Rust engine at T - 40s (or immediately if overdue/close)
-		if job.FireAt-now <= 40_000 {
-			claimed, err := m.store.ClaimJob(ctx, job.ID)
+		remaining := frame.RemainingCampus(m.clk, time.UnixMilli(job.FireAt))
+		if remaining < -scheduledMaxOverdue {
+			// Refuse to fire stale armed jobs after extended downtime.
+			_, _ = m.store.CancelJob(ctx, job.UserID, job.ID, "任务已超过开抢窗口 10 分钟，已自动停止", m.clk.NowUnixMs())
+			continue
+		}
+		if remaining <= lead {
+			runID := uuid.NewString()
+			claimed, err := m.store.ClaimScheduled(ctx, job.ID, runID, m.clk.NowUnixMs())
 			if err != nil || !claimed {
 				continue
 			}
-			go m.executeJob(ctx, job, job.FireAt, true, "scheduled")
-		}
-	}
-}
-
-func (m *Manager) tickWatch(ctx context.Context) {
-	jobs, err := m.store.ListArmedJobs(ctx)
-	if err != nil {
-		return
-	}
-	for _, job := range jobs {
-		if job.Mode != "watch" {
-			continue
-		}
-		acc, err := m.store.GetJwxtAccount(ctx, job.UserID)
-		if err != nil || acc.Status != "active" {
-			continue
-		}
-		cookie, err := m.vault.Decrypt(acc.SessionCookieCiphertext)
-		if err != nil || cookie == "" {
-			continue
-		}
-		courses, err := m.jwxt.SyncCourses(ctx, job.UserID, cookie)
-		if err != nil {
-			continue
-		}
-		_ = m.store.UpsertCourses(ctx, job.UserID, courses)
-		seatByClass := make(map[string]int, len(courses))
-		for _, c := range courses {
-			seatByClass[c.ClassID] = c.Seats
-			key := job.UserID + ":" + c.ClassID
-			m.mu.Lock()
-			prev, seen := m.lastSeats[key]
-			m.lastSeats[key] = c.Seats
-			m.mu.Unlock()
-			if seen && prev != c.Seats {
-				_ = m.store.RecordObservation(ctx, job.UserID, c.ClassID, c.Seats)
-				m.hub.Publish(job.UserID, "seat_delta", map[string]any{
-					"classId":    c.ClassID,
-					"courseName": c.CourseName,
-					"prevSeats":  prev,
-					"seats":      c.Seats,
-					"delta":      c.Seats - prev,
-				})
-			}
-		}
-
-		// Trigger immediate Rust execution when any pending target has seats > 0
-		hasOpening := false
-		for _, t := range job.Targets {
-			if t.Status == "pending" && seatByClass[t.ClassID] > 0 {
-				hasOpening = true
-				break
-			}
-		}
-		if hasOpening {
-			claimed, err := m.store.ClaimJob(ctx, job.ID)
-			if err == nil && claimed {
-				go m.executeJob(ctx, job, time.Now().UnixMilli(), false, "watch")
-			}
+			job.RunID = runID
+			job.Status = store.JobRunningPreflight
+			m.launchJob(ctx, job, job.FireAt, true, "scheduled")
 		}
 	}
 }
@@ -158,78 +199,146 @@ func (m *Manager) FireNow(ctx context.Context, userID, jobID string) error {
 	if err != nil {
 		return err
 	}
-	if job.Status == "running" {
+	if job.Status == store.JobRunningPreflight || job.Status == store.JobRunningDispatched || job.Status == store.JobReconciling {
 		return errors.New("任务正在执行，请勿重复提交")
 	}
-	if job.PersonalRound != 0 && time.Now().UnixMilli() < job.FireAt {
+	if job.PersonalRound != 0 && m.clk.NowUnixMs() < job.FireAt {
 		return errors.New("个人定时任务尚未到开抢时间")
 	}
 	if job.Mode == "scheduled" && job.FireAt <= 0 {
 		return errors.New("开抢时间待定，暂不能执行定时任务")
 	}
-	if job.Status == "armed" && job.Mode == "scheduled" {
+	if job.Status == store.JobArmed && job.Mode == "scheduled" {
 		return errors.New("定时任务已武装，正在等待自动执行")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, active := m.activeRuns[jobID]; active {
-		return errors.New("上次执行仍在核验，请稍后查看结果")
-	}
-	claimed, e := m.store.ClaimImmediate(ctx, *job)
-	if e != nil || !claimed {
+
+	runID := uuid.NewString()
+	claimed, err := m.store.ClaimImmediate(ctx, userID, jobID, runID, m.clk.NowUnixMs())
+	if err != nil {
 		return errors.New("任务已执行或状态已变化，请核对已选课表")
 	}
-	go m.executeJob(context.Background(), *job, time.Now().UnixMilli(), false, "manual")
+
+	m.mu.Lock()
+	parent := m.baseCtx
+	m.mu.Unlock()
+	m.launchJob(parent, *claimed, m.clk.NowUnixMs(), false, "manual")
 	return nil
 }
 
-func (m *Manager) Cancel(ctx context.Context, jobID string) {
+// Cancel cancels an armed, preflight, or dispatched job safely without masking partial fills.
+func (m *Manager) Cancel(ctx context.Context, userID, jobID, reason string) error {
+	if reason == "" {
+		reason = "用户手动取消"
+	}
+	prev, err := m.store.CancelJob(ctx, userID, jobID, reason, m.clk.NowUnixMs())
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
-	cancel, ok := m.activeRuns[jobID]
+	cancel := m.activeRuns[jobID]
 	m.mu.Unlock()
-	if ok {
+	if cancel != nil {
 		cancel()
 	}
-	_ = m.engine.CancelJob(ctx, jobID)
-	_ = m.store.UpdateJobStatus(ctx, jobID, "cancelled", "用户手动取消")
+	if prev == store.JobRunningPreflight || prev == store.JobRunningDispatched {
+		// Always issue scoped engine cancel (creates (job_id, run_id) tombstone if dispatched call is in flight).
+		runID := ""
+		if cur, e := m.store.GetJob(ctx, userID, jobID); e == nil && cur != nil {
+			runID = cur.RunID
+		}
+		_ = m.engine.CancelJob(ctx, jobID, runID)
+	}
+	if prev == store.JobRunningDispatched {
+		m.publish(ctx, userID, "job_audit", map[string]any{"jobId": jobID, "stage": "failed", "detail": "已请求取消，等待引擎收尾"})
+		return nil
+	}
+	finalStatus := store.JobCancelled
+	if updated, e := m.store.GetJob(ctx, userID, jobID); e == nil && updated != nil {
+		finalStatus = updated.Status
+	}
+	m.publish(ctx, userID, "job_finished", map[string]any{"jobId": jobID, "status": finalStatus, "reason": reason})
+	return nil
 }
 
-func (m *Manager) executeJob(parent context.Context, job store.Job, fireAtUnixMs int64, timed bool, source string) {
-	ctx, cancel := context.WithCancel(m.startAudit(parent, job, source))
-	defer cancel()
+// AbortActiveJobs forcibly cancels live in-process goroutines and sends scoped engine cancels
+// even when DB status was already transitioned atomically by KickUser.
+func (m *Manager) AbortActiveJobs(ctx context.Context, userID string, ids []string, reason string) {
+	for _, id := range ids {
+		m.mu.Lock()
+		cancel := m.activeRuns[id]
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		runID := ""
+		if cur, e := m.store.GetJob(ctx, userID, id); e == nil && cur != nil {
+			runID = cur.RunID
+		}
+		if m.engine != nil {
+			_ = m.engine.CancelJob(ctx, id, runID)
+		}
+		m.publish(ctx, userID, "job_audit", map[string]any{"jobId": id, "stage": "failed", "detail": reason})
+	}
+}
 
+// CancelPreflightIDs cancels global running_preflight jobs invalidated by admin schedule updates.
+func (m *Manager) CancelPreflightIDs(ctx context.Context, ids []string, reason string) {
+	for _, id := range ids {
+		m.mu.Lock()
+		cancel := m.activeRuns[id]
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		_ = m.engine.CancelJob(ctx, id, "")
+	}
+}
+
+// launchJob registers activeRuns BEFORE spawning the goroutine, closing the claim->register cancel race.
+func (m *Manager) launchJob(parent context.Context, job store.Job, fireAtUnixMs int64, timed bool, source string) {
+	runCtx, cancel := context.WithCancel(startAudit(parent, job, source))
 	m.mu.Lock()
 	if _, active := m.activeRuns[job.ID]; active {
 		m.mu.Unlock()
+		cancel()
 		return
 	}
 	m.activeRuns[job.ID] = cancel
 	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.activeRuns, job.ID)
-		m.mu.Unlock()
-	}()
 
-	fail := func(err error) {
-		if ctx.Err() != nil {
-			return
-		}
-		record(ctx, "failed", err.Error(), time.Time{})
-		_ = m.store.UpdateJobStatus(ctx, job.ID, "failed", err.Error())
-		m.hub.Publish(job.UserID, "job_finished", map[string]any{"jobId": job.ID, "status": "failed", "reason": err.Error()})
+	m.wg.Go(func() {
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			delete(m.activeRuns, job.ID)
+			m.mu.Unlock()
+		}()
+		m.executeJob(runCtx, job, fireAtUnixMs, timed)
+	})
+}
+
+func (m *Manager) executeJob(ctx context.Context, job store.Job, fireAtUnixMs int64, timed bool) {
+	failPreflight := func(status, reason string) {
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = m.record(ctx, "failed", reason, time.Time{})
+		_ = m.store.FinalizePreflightFailure(persist, job.ID, job.RunID, status, reason, m.clk.NowUnixMs())
+		m.publish(persist, job.UserID, "job_finished", map[string]any{"jobId": job.ID, "status": status, "reason": reason})
+		m.enqueueJobDossier(persist, job.UserID, job.ID)
 	}
-	record(ctx, "started", fmt.Sprintf("计划时间 %s", time.UnixMilli(job.FireAt).In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04:05")), time.Time{})
+
+	_ = m.record(ctx, "started", fmt.Sprintf("计划时间 %s", time.UnixMilli(job.FireAt).In(clock.CampusTZ).Format("01-02 15:04:05")), time.Time{})
+
 	groupMap := make(map[string][]store.JobTarget)
 	done := make(map[string]bool)
 	for _, t := range job.Targets {
-		if t.Status == "submitted" {
+		if t.Status == store.TargetSubmitted {
 			done[t.GroupKey] = true
 		}
 		if _, ok := groupMap[t.GroupKey]; !ok {
 			groupMap[t.GroupKey] = nil
 		}
-		if t.Status == "pending" {
+		if t.Status == store.TargetPending {
 			groupMap[t.GroupKey] = append(groupMap[t.GroupKey], t)
 		}
 	}
@@ -237,55 +346,67 @@ func (m *Manager) executeJob(parent context.Context, job store.Job, fireAtUnixMs
 		if done[key] {
 			delete(groupMap, key)
 		} else if len(items) == 0 {
-			fail(errors.New("存在未成功且无待提交目标的志愿组，请核对结果"))
+			failPreflight(store.JobFailed, "存在未成功且无待提交目标的志愿组，请核对结果")
 			return
 		}
 	}
 	if len(groupMap) == 0 {
 		if len(done) == 0 {
-			fail(errors.New("没有可提交的志愿"))
+			failPreflight(store.JobFailed, "没有可提交的志愿")
 			return
 		}
-		_ = m.store.UpdateJobStatus(ctx, job.ID, "succeeded", "")
+		_ = m.store.FinalizePreflightFailure(ctx, job.ID, job.RunID, store.JobSucceeded, "", m.clk.NowUnixMs())
 		return
 	}
-	// Login and course browsing never authorize a later submission. Discover
-	// the round again using exactly the session handed to the engine.
-	required := jwxt.RoundRequirement{Number: job.PersonalRound}
+
+	gs, gsErr := m.store.GetGlobalSettings(ctx)
+	selectionTerm := jwxt.SelectionTerm
+	if gsErr == nil && gs.SelectionTerm != "" {
+		selectionTerm = gs.SelectionTerm
+	}
+	required := jwxt.RoundRequirement{Number: job.PersonalRound, Term: selectionTerm}
 	if job.Mode == "scheduled" && job.PersonalRound == 0 {
-		gs, e := m.store.GetGlobalSettings(ctx)
-		if e != nil || gs.FireAt <= 0 || job.FireAt != gs.FireAt {
-			fail(errors.New("定时任务时间已变更或待定，请重新确认"))
+		if gsErr != nil || gs.FireAt <= 0 || job.FireAt != gs.FireAt {
+			failPreflight(store.JobFailed, "定时任务时间已变更或待定，请重新确认")
 			return
 		}
 		if gs.FireMode == "auto" {
-			required = jwxt.RoundRequirement{Number: gs.RoundNumber, PublishedStart: gs.FireAt}
+			required = jwxt.RoundRequirement{Number: gs.RoundNumber, Term: selectionTerm, PublishedStart: gs.FireAt}
 		}
 	}
-	at := time.UnixMilli(fireAtUnixMs)
+
+	campusAt := time.UnixMilli(fireAtUnixMs)
 	label := "按时间匹配可选批次"
 	if required.Number != 0 {
 		label = fmt.Sprintf("第 %d 轮", required.Number)
 	}
-	record(ctx, "round", label, time.Time{})
+	_ = m.record(ctx, "round", label, time.Time{})
+
 	var cookie string
-	var clock engineclient.CalibrationResult
+	var cal engineclient.CalibrationResult
 	var err error
 	if timed {
-		cookie, clock, err = m.scheduledChecks(ctx, job.UserID, at)
+		cookie, cal, err = m.scheduledChecks(ctx, job.UserID, campusAt)
 	} else {
-		began := time.Now()
-		cookie, err = m.sessions.Ensure(ctx, job.UserID)
+		started := m.clk.Now()
+		cookie, err = m.checkedSession(ctx, job.UserID)
 		if err == nil {
-			record(ctx, "login", "教务登录有效", began)
+			_ = m.record(ctx, "login", "教务登录有效", started)
 		}
 	}
-	if err != nil {
-		fail(err)
+	if ctx.Err() != nil {
+		failPreflight(store.JobCancelled, "任务已取消，未提交")
 		return
 	}
-	if now := time.Now().Add(clock.Offset()); !timed && at.Before(now) {
-		at = now
+	if err != nil {
+		failPreflight(store.JobFailed, err.Error())
+		return
+	}
+	frame := clock.CampusFrame{OffsetMs: cal.ServerOffsetMs}
+	if !timed {
+		if now := frame.CampusNow(m.clk); campusAt.Before(now) {
+			campusAt = now
+		}
 	}
 
 	ordered := make([]groupOrder, 0, len(groupMap))
@@ -299,62 +420,96 @@ func (m *Manager) executeJob(parent context.Context, job store.Job, fireAtUnixMs
 		}
 		return ordered[i].key < ordered[j].key
 	})
-	// Only read-only checks may be retried. No course POST has been made here.
+
+	// Dedicated roundSlots pool prevents candidate checks from starving T=0 opening probes.
 	lookup := func(probe context.Context) (string, error) {
 		select {
-		case m.batchSlots <- struct{}{}:
-			defer func() { <-m.batchSlots }()
+		case m.roundSlots <- struct{}{}:
+			defer func() { <-m.roundSlots }()
 		case <-probe.Done():
 			return "", probe.Err()
 		}
 		start := time.Now()
-		id, e := m.jwxt.PrepareScheduledSubmission(probe, cookie, at, required)
+		id, e := m.portal.PrepareScheduledSubmission(probe, cookie, campusAt, required)
 		if !timed {
 			if e == nil {
-				record(ctx, "batch_ready", "确认可选批次", start)
+				_ = m.record(ctx, "batch_ready", "确认可选批次", start)
 			} else {
-				record(ctx, "batch_stop", "本次未确认可选批次", start)
+				_ = m.record(ctx, "batch_stop", "本次未确认可选批次", start)
 			}
 		}
 		return id, e
 	}
-	prepare := func() (string, []engineclient.TargetGroup, error) {
+
+	prepare := func() (string, []engineclient.TargetGroup, []candidateOutcome, error) {
 		var batch string
 		var e error
+		opens := frame.HostTimeFor(campusAt)
 		if timed {
-			batch, e = m.rounds.waitForRound(ctx, at.Add(-clock.Offset()), roundKey{at: at.UnixMilli(), number: required.Number}, lookup)
+			batch, e = m.rounds.waitForRound(ctx, opens, roundKey{at: campusAt.UnixMilli(), number: required.Number}, lookup, func(stage, detail string, started time.Time) {
+				_ = m.record(ctx, stage, detail, started)
+			})
 		} else {
 			batch, e = lookup(ctx)
 		}
 		if e != nil {
-			return "", nil, e
+			return "", nil, nil, e
 		}
-		opens := at.Add(-clock.Offset())
 		if time.Until(opens) < 500*time.Millisecond {
-			go func() { _ = m.engine.Warm(ctx, job.ID, m.jwxt.BaseURL) }()
+			go func() {
+				_ = m.engine.Warm(ctx, job.ID, m.portal.BaseURLString(), min(len(ordered), max(1, job.MaxConcurrentGroups)))
+			}()
 		}
-		groups, e := m.checkGroups(ctx, cookie, batch, ordered, opens)
-		return batch, groups, e
+		groups, failures, e := m.checkGroups(ctx, cookie, batch, ordered, opens)
+		return batch, groups, failures, e
 	}
-	batch, groups, err := prepare()
-	if errors.Is(err, jwxt.ErrSession) {
-		record(ctx, "session_expired", "会话失效，重新验证", time.Time{})
+
+	batch, groups, candFailures, err := prepare()
+	if errors.Is(err, jwxt.ErrSession) || errors.Is(err, auth.ErrPortalSession) {
+		_ = m.record(ctx, "session_expired", "会话失效，重新验证", time.Time{})
 		cookie, err = m.checkedSession(ctx, job.UserID)
 		if err == nil {
-			batch, groups, err = prepare()
+			batch, groups, candFailures, err = prepare()
+		}
+	}
+	if ctx.Err() != nil {
+		failPreflight(store.JobCancelled, "任务已取消，未提交")
+		return
+	}
+	if err != nil {
+		failPreflight(store.JobFailed, err.Error())
+		return
+	}
+
+	if timed && job.PersonalRound == 0 {
+		current, e := m.store.GetGlobalSettings(ctx)
+		if e != nil || current.FireAt != job.FireAt || (current.FireMode == "auto" && current.RoundNumber != required.Number) || (current.FireMode != "auto" && required.Number != 0) {
+			failPreflight(store.JobFailed, "开抢时间或目标轮次已变更，未提交")
+			return
 		}
 	}
 
-	if err != nil {
-		fail(err)
+	// Only persist candidate preflight rejections once we are genuinely dispatching.
+	for _, f := range candFailures {
+		_ = m.store.UpdateTargetFailure(ctx, f.target.ID, f.err.Error(), m.clk.NowUnixMs())
+	}
+
+	if err := m.record(ctx, "dispatch", fmt.Sprintf("向引擎交付 %d 个志愿组", len(groups)), time.Time{}); err != nil {
+		failPreflight(store.JobFailed, "执行记录保存失败，未提交")
 		return
 	}
+	if err := m.store.MarkDispatched(ctx, job.ID, job.RunID, m.clk.NowUnixMs()); err != nil {
+		failPreflight(store.JobCancelled, "任务状态已变化，未提交")
+		return
+	}
+
 	req := engineclient.ExecuteJobRequest{
 		RequireCalibration:  timed,
-		ServerOffsetMs:      clock.ServerOffsetMs,
-		RTTP50Us:            clock.RTTP50Us,
+		ServerOffsetMs:      cal.ServerOffsetMs,
+		RTTP50Us:            cal.RTTP50Us,
 		JobID:               job.ID,
-		BaseURL:             m.jwxt.BaseURL,
+		RunID:               job.RunID,
+		BaseURL:             m.portal.BaseURLString(),
 		JSESSIONID:          cookie,
 		BatchID:             batch,
 		FireAtUnixMs:        fireAtUnixMs,
@@ -362,102 +517,158 @@ func (m *Manager) executeJob(parent context.Context, job store.Job, fireAtUnixMs
 		WaveIntervalMs:      job.WaveIntervalMs,
 		MaxWaves:            job.MaxWaves,
 		MaxConcurrentGroups: job.MaxConcurrentGroups,
+		FallbackOnConflict:  job.FallbackOnConflict,
 		Groups:              groups,
 	}
 
-	if ctx.Err() != nil {
-		return
-	}
-	if timed && job.PersonalRound == 0 {
-		current, e := m.store.GetGlobalSettings(ctx)
-		if e != nil || current.FireAt != job.FireAt || (current.FireMode == "auto" && current.RoundNumber != required.Number) || (current.FireMode != "auto" && required.Number != 0) {
-			fail(errors.New("开抢时间或目标轮次已变更，未提交"))
-			return
-		}
-	}
-	if record(ctx, "dispatch", fmt.Sprintf("向引擎交付 %d 个志愿组", len(groups)), time.Time{}) != nil {
-		fail(errors.New("执行记录保存失败，未提交"))
-		return
-	}
-	if err := m.engine.ExecuteJob(ctx, req); err != nil {
-		fail(errors.New("引擎未确认接收，需核对课表，禁止重放"))
-		verify := map[string]bool{}
+	if err := m.engine.ExecuteJob(context.WithoutCancel(ctx), req); err != nil {
+		verify := make(map[string]store.JobTarget)
 		for _, g := range groups {
 			for _, c := range g.Candidates {
-				verify[c.ClassID] = true
+				verify[c.TargetID] = targetByID(job.Targets, c.TargetID)
 			}
 		}
-		m.reconcile(ctx, cookie, batch, verify)
+		_ = m.store.FinalizeAfterEngine(context.WithoutCancel(ctx), job.ID, job.RunID, store.JobFailed, "引擎未确认接收，需核对课表，禁止重放", 0, true, m.clk.NowUnixMs())
+		m.reconcileAndPersist(ctx, job, cookie, batch, verify, store.JobFailed)
+		m.enqueueJobDossier(ctx, job.UserID, job.ID)
 		return
 	}
-	verify := map[string]bool{}
-	finished := false
-	_ = m.engine.StreamEvents(ctx, job.ID, func(evt engineclient.ExecutionEvent) {
-		if evt.JobID != job.ID {
-			return
-		}
-		if evt.Type == "attempt_result" && (evt.Success || evt.Outcome == "duplicate" || evt.Outcome == "transport_error" || evt.Outcome == "invalid_response") {
-			verify[evt.ClassID] = true
-		}
-		if evt.Type == "job_finished" {
-			finished = true
-			if evt.Status == "succeeded" && len(groups) < len(ordered) {
-				evt.Status = "partial"
-			}
-		}
-		m.handleEngineEvent(ctx, job.UserID, evt)
-		detail := evt.Status
-		switch evt.Type {
-		case "wave_fired":
-			detail = fmt.Sprintf("教学班 %s · 第 %d 波", evt.ClassID, evt.Wave)
-		case "attempt_result":
-			detail = fmt.Sprintf("%s · HTTP %d · %d µs", evt.Outcome, evt.StatusCode, evt.LatencyUs)
-		case "warmup_ready":
-			detail = fmt.Sprintf("已建立 %d 个连接", evt.Groups)
-		}
-		recordEngine(ctx, evt.Type, detail, evt.AtUnixMs)
-	})
-	if !finished && ctx.Err() == nil {
-		fail(errors.New("引擎事件中断，需核对课表，禁止重放"))
-		for _, g := range groups {
-			for _, c := range g.Candidates {
-				verify[c.ClassID] = true
-			}
-		}
-	}
-	m.reconcile(ctx, cookie, batch, verify)
+
+	m.ingestAndFinalize(ctx, job, cookie, batch, 0, false)
 }
 
-func (m *Manager) handleEngineEvent(ctx context.Context, userID string, evt engineclient.ExecutionEvent) {
-	switch evt.Type {
-	case "attempt_result":
-		_ = m.store.RecordAttempt(ctx, store.Attempt{
-			JobID:       evt.JobID,
-			TargetID:    evt.TargetID,
-			GroupKey:    evt.GroupKey,
-			ClassID:     evt.ClassID,
-			Wave:        evt.Wave,
-			StatusCode:  evt.StatusCode,
-			Success:     evt.Success,
-			Outcome:     evt.Outcome,
-			Message:     evt.Message,
-			LatencyUs:   evt.LatencyUs,
-			RequestedAt: evt.AtUnixMs,
-		})
-		switch evt.Outcome {
-		case "filled":
-			_ = m.store.UpdateTargetStatus(ctx, evt.TargetID, "submitted", "")
-			_ = m.store.MarkGroupSkippedExcept(ctx, evt.JobID, evt.GroupKey, evt.ClassID)
-		case "not_open_yet":
-			// The engine may still receive an explicit answer on a later attempt.
-		default:
-			_ = m.store.UpdateTargetStatus(ctx, evt.TargetID, "failed", evt.Message)
+func targetByID(targets []store.JobTarget, id string) store.JobTarget {
+	for _, t := range targets {
+		if t.ID == id {
+			return t
 		}
-	case "circuit_tripped":
-		_ = m.store.UpdateJobStatus(ctx, evt.JobID, "failed", evt.Reason)
-	case "job_finished":
-		_ = m.store.UpdateJobStatus(ctx, evt.JobID, evt.Status, "")
+	}
+	return store.JobTarget{ID: id}
+}
+
+func (m *Manager) ingestAndFinalize(ctx context.Context, job store.Job, cookie, batch string, startSeq uint64, isRecovery bool) {
+	cursor := startSeq
+	verify := make(map[string]store.JobTarget)
+	finished := false
+	finalStatus := store.JobFailed
+	lastCircuitReason := ""
+
+	// Reconnect on transient UDS drops until JobFinished arrives (never replays POST).
+	for retry := 0; retry < 5 && !finished; retry++ {
+		if retry > 0 {
+			if waitFor(context.WithoutCancel(ctx), time.Duration(retry)*200*time.Millisecond) != nil {
+				break
+			}
+		}
+		err := m.engine.StreamEvents(context.WithoutCancel(ctx), job.ID, cursor, func(evt engineclient.ExecutionEvent) error {
+			if evt.JobID != job.ID {
+				return nil
+			}
+			if evt.Seq > cursor {
+				cursor = evt.Seq
+			}
+			switch evt.Type {
+			case "attempt_result":
+				_, _ = m.store.RecordAttemptAndTransition(context.WithoutCancel(ctx), store.Attempt{
+					JobID:       evt.JobID,
+					RunID:       job.RunID,
+					EngineSeq:   evt.Seq,
+					TargetID:    evt.TargetID,
+					GroupKey:    evt.GroupKey,
+					ClassID:     evt.ClassID,
+					Wave:        evt.Wave,
+					StatusCode:  evt.StatusCode,
+					Success:     evt.Success,
+					Outcome:     evt.Outcome,
+					Message:     evt.Message,
+					LatencyUs:   evt.LatencyUs,
+					RequestedAt: evt.AtUnixMs,
+				}, evt.Outcome == "filled", evt.Seq, m.clk.NowUnixMs())
+				if outcomeNeedsReconcile(evt.Outcome, evt.Success) {
+					verify[evt.TargetID] = targetByID(job.Targets, evt.TargetID)
+				}
+			case "circuit_tripped":
+				lastCircuitReason = evt.Reason
+				_ = m.store.UpdateEngineCursor(context.WithoutCancel(ctx), job.ID, job.RunID, evt.Seq, m.clk.NowUnixMs())
+			case "job_finished":
+				finished = true
+				finalStatus = evt.Status
+			default:
+				_ = m.store.UpdateEngineCursor(context.WithoutCancel(ctx), job.ID, job.RunID, evt.Seq, m.clk.NowUnixMs())
+			}
+
+			detail := evt.Status
+			switch evt.Type {
+			case "wave_fired":
+				detail = fmt.Sprintf("教学班 %s · 第 %d 波", evt.ClassID, evt.Wave)
+			case "attempt_result":
+				detail = fmt.Sprintf("%s · HTTP %d · %d µs", evt.Outcome, evt.StatusCode, evt.LatencyUs)
+			case "warmup_ready":
+				detail = fmt.Sprintf("已建立 %d 个连接", evt.Groups)
+			case "circuit_tripped":
+				detail = evt.Reason
+			}
+			m.recordEngine(ctx, evt.Type, detail, evt.AtUnixMs)
+			// Unified camelCase telemetry payload for the frontend.
+			m.publish(ctx, job.UserID, evt.Type, map[string]any{
+				"jobId":      evt.JobID,
+				"runId":      job.RunID,
+				"seq":        evt.Seq,
+				"groupKey":   evt.GroupKey,
+				"targetId":   evt.TargetID,
+				"classId":    evt.ClassID,
+				"wave":       evt.Wave,
+				"statusCode": evt.StatusCode,
+				"success":    evt.Success,
+				"outcome":    evt.Outcome,
+				"message":    evt.Message,
+				"latencyUs":  evt.LatencyUs,
+				"reason":     evt.Reason,
+				"status":     evt.Status,
+			})
+			return nil
+		})
+		if err == nil {
+			break
+		}
+		if errors.Is(err, engineclient.ErrNotFound) {
+			break
+		}
 	}
 
-	m.hub.Publish(userID, evt.Type, evt)
+	if !finished {
+		for _, t := range job.Targets {
+			if t.Status != store.TargetSkipped {
+				verify[t.ID] = t
+			}
+		}
+		if lastCircuitReason == "" {
+			lastCircuitReason = "引擎事件中断，需核对课表，禁止重放"
+		}
+	}
+
+	persistCtx, pCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer pCancel()
+	markRec := len(verify) > 0
+	reason := lastCircuitReason
+	if finalStatus == store.JobSucceeded || finalStatus == store.JobPartial {
+		reason = ""
+	}
+	_ = m.store.FinalizeAfterEngine(persistCtx, job.ID, job.RunID, finalStatus, reason, cursor, markRec, m.clk.NowUnixMs())
+	if markRec {
+		m.reconcileAndPersist(ctx, job, cookie, batch, verify, finalStatus)
+	}
+	if finished || isRecovery {
+		_ = m.engine.AckJob(persistCtx, job.ID)
+	}
+
+	// Continuous watch re-arms unfilled groups only when no auth/rate-limit circuit breaker tripped.
+	if job.Mode == "watch" && job.WatchPolicy == store.WatchContinuous && lastCircuitReason == "" && ctx.Err() == nil {
+		if refreshed, err := m.store.GetJob(persistCtx, job.UserID, job.ID); err == nil {
+			if refreshed.Status == store.JobFailed || refreshed.Status == store.JobPartial {
+				_, _ = m.store.RearmWatchJob(persistCtx, job.ID, m.clk.NowUnixMs())
+			}
+		}
+	}
+	m.enqueueJobDossier(ctx, job.UserID, job.ID)
 }

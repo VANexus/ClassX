@@ -58,6 +58,15 @@ class Timeval(ctypes.Structure):
     _fields_ = [("sec", ctypes.c_long), ("usec", ctypes.c_long)]
 
 
+def to_timeval(offset):
+    # Normalize microseconds so rounding never yields ±1_000_000 (EINVAL on Linux).
+    total_us = round(offset * 1_000_000)
+    sec, rem = divmod(abs(total_us), 1_000_000)
+    if total_us < 0:
+        return Timeval(-sec, -rem)
+    return Timeval(sec, rem)
+
+
 def main():
     if not unsynced():
         print("NTP synchronized, fallback idle")
@@ -80,7 +89,7 @@ def main():
     if sys.argv[1:] != ["--apply"] or abs(offset) < 1.5 or abs(left) > 0.5 or not unsynced():
         return
     # adjtime slews gradually. Never step CLOCK_REALTIME or mark NTP synced.
-    adjust = Timeval(int(offset), round((offset - int(offset)) * 1e6))
+    adjust = to_timeval(offset)
     if adjtime(ctypes.byref(adjust), None) != 0:
         raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
     print("Gradual correction queued")

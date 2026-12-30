@@ -83,6 +83,7 @@ async fn speculative_waves_then_full_fallback_to_filled() {
     let req = ExecuteJobRequest {
         require_calibration: false,
         job_id: "job-speculative".into(),
+        run_id: "run-spec".into(),
         base_url,
         jsessionid: std::process::id().to_string(),
         batch_id: "a".repeat(32),
@@ -91,6 +92,7 @@ async fn speculative_waves_then_full_fallback_to_filled() {
         wave_interval_ms: 15,
         max_waves: 5,
         max_concurrent_groups: 1,
+        fallback_on_conflict: false,
         server_offset_ms: 0.0,
         rtt_p50_us: 0,
         groups: vec![TargetGroup {
@@ -163,6 +165,7 @@ async fn circuit_breaker_trips_on_auth_expired() {
     let req = ExecuteJobRequest {
         require_calibration: false,
         job_id: "job-auth-fail".into(),
+        run_id: "run-auth".into(),
         base_url,
         jsessionid: std::process::id().to_string(),
         batch_id: "b".repeat(32),
@@ -171,6 +174,7 @@ async fn circuit_breaker_trips_on_auth_expired() {
         wave_interval_ms: 15,
         max_waves: 5,
         max_concurrent_groups: 1,
+        fallback_on_conflict: false,
         server_offset_ms: 0.0,
         rtt_p50_us: 0,
         groups: vec![TargetGroup {

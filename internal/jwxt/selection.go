@@ -173,6 +173,7 @@ func (c *Client) enterSelectionContext(ctx context.Context, cookie string, at ti
 
 type RoundRequirement struct {
 	Number int
+	Term   string
 	// For a global automatic schedule the published start must still match.
 	PublishedStart int64
 }
@@ -188,7 +189,7 @@ func (c *Client) enterRound(ctx context.Context, cookie string, at time.Time, re
 		if e != nil {
 			return "", errRoundFormat
 		}
-		window, e := findWindow(doc, at, required.Number, false)
+		window, e := findWindow(doc, at, required.Number, false, required.Term)
 		if e != nil {
 			return "", e
 		}

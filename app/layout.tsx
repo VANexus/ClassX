@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
+import { AppSessionProvider } from "@/components/AppSessionProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "XClass",
-  description: "查看选课倒计时、管理任务、编排志愿与核对个人课表。",
+  title: "SOCL-X · 智能选课中台",
+  description: "查看选课倒计时、培养方案诊断、红黑榜口碑与智能排课推荐。",
 };
 
 // Resolve the preference before first paint. No account data is stored here.
@@ -21,13 +23,26 @@ const appearance = `(function(){
   window.addEventListener('storage',function(e){if(e.key===key||!e.key)apply()});
 })()`;
 
-export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+export default function RootLayout({
+  children,
+  modal,
+}: Readonly<{
+  children: React.ReactNode;
+  modal: React.ReactNode;
+}>) {
   return (
     <html lang="zh-CN" suppressHydrationWarning>
-      <head><script dangerouslySetInnerHTML={{ __html: appearance }} /></head>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: appearance }} />
+      </head>
       <body>
         <div aria-hidden="true" className="scenery" />
-        {children}
+        <Suspense fallback={null}>
+          <AppSessionProvider>
+            {children}
+            {modal}
+          </AppSessionProvider>
+        </Suspense>
       </body>
     </html>
   );

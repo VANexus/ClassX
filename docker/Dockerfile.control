@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+FROM golang:1.27-bookworm AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+COPY recon/courses-all.csv ./recon/courses-all.csv
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /out/socl-control ./cmd/socl-control \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /out/socl-rep-import ./cmd/socl-rep-import
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --create-home socl \
+ && mkdir -p /run/socl-engine /app/recon \
+ && chown -R socl:socl /run/socl-engine /app
+COPY --from=builder /out/socl-control /usr/local/bin/socl-control
+COPY --from=builder /out/socl-rep-import /usr/local/bin/socl-rep-import
+COPY --from=builder /src/recon/courses-all.csv /app/recon/courses-all.csv
+WORKDIR /app
+USER socl
+ENV LISTEN_ADDR=:8080 \
+    ENGINE_SOCK=/run/socl-engine/socl-engine.sock \
+    SAMPLE_CSV=/app/recon/courses-all.csv \
+    HTTP_PROXY="" HTTPS_PROXY="" ALL_PROXY="" NO_PROXY="*"
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+CMD ["/usr/local/bin/socl-control"]

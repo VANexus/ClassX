@@ -54,7 +54,7 @@ export function WeeklyTimetable({ ticket, hoveredCourse, enrolled }: {
   const unscheduled: string[] = [];
   function add(course: EnrolledCourse, kind: Block["kind"], group?: string) {
     const slots = parseScheduleSlots(course.scheduleRaw);
-    const rooms = course.room.split(/<br\s*\/?>|\n/i);
+    const rooms = (course.room || "").split(/<br\s*\/?>|[\n\r+＋;；]/i);
     if (!slots.length && kind !== "预览") unscheduled.push(course.courseName);
     slots.forEach((slot, index) => {
       const weekMask = visibleWeeks(slot.weekMask, view);
@@ -65,19 +65,22 @@ export function WeeklyTimetable({ ticket, hoveredCourse, enrolled }: {
       });
     });
   }
+  const isSameCourse = (a: EnrolledCourse, b: EnrolledCourse) =>
+    (Boolean(a.classId) && Boolean(b.classId) && a.classId === b.classId) ||
+    (!a.classId && a.courseCode !== "" && a.courseCode === b.courseCode && a.scheduleRaw === b.scheduleRaw);
   for (const c of enrolled) add(c, "已选");
   for (const c of ticket) {
-    if (enrolled.some((e) => e.classId === c.classId)) continue;
+    if (enrolled.some((e) => isSameCourse(e, c))) continue;
     const group = c.groupKey.trim() || c.courseName;
     add(c, groups.has(group) ? "备选" : "志愿", group);
     groups.add(group);
   }
-  if (hoveredCourse && ![...enrolled, ...ticket].some((c) => c.classId === hoveredCourse.classId)) {
+  if (hoveredCourse && ![...enrolled, ...ticket].some((c) => isSameCourse(c, hoveredCourse))) {
     add(hoveredCourse, "预览", hoveredCourse.courseName);
   }
   const stacks = stackBlocks(blocks);
   const detail = blocks.find((b) => b.key === selected);
-  const overlaps = detail && blocks.filter((b) => collide(detail, b));
+  const overlaps = detail && blocks.filter((b) => collide(detail, b) && b.kind !== "预览");
   return (
     <div className={styles.root}>
       <div className={styles.tools}>
@@ -96,10 +99,10 @@ export function WeeklyTimetable({ ticket, hoveredCourse, enrolled }: {
       <div className={styles.scroll} role="region" aria-label="一周课程安排" tabIndex={0}>
         <div className={styles.grid}>
           {DAY_LABELS.map((d,i) => <div key={d} className={styles.day} style={{ gridRow: 1, gridColumn: i + 2 }}>{d}</div>)}
-          {Array.from({length:12}, (_, i) => (
+          {Array.from({length:15}, (_, i) => (
             <div key={i} className={styles.period} style={{ gridRow: i + 2, gridColumn: 1 }}>{i + 1}</div>
           ))}
-          {Array.from({length:84}, (_, i) => (
+          {Array.from({length:105}, (_, i) => (
             <div key={i} aria-hidden className={styles.empty} style={{ gridRow: Math.floor(i / 7) + 2, gridColumn: (i % 7) + 2 }} />
           ))}
           {stacks.map(({day, start, end, items}) => (

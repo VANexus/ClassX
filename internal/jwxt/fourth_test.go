@@ -63,7 +63,7 @@ func TestThirdRoundOnlyAtPlannedTime(t *testing.T) {
 		{strings.ReplaceAll(strings.ReplaceAll(row, "12-29", "12-28"), "12-30", "12-29"), false},
 	} {
 		doc, _ := html.Parse(strings.NewReader(header + tc.body + "</table>"))
-		win, e := findWindow(doc, at, 3, false)
+		win, e := findWindow(doc, at, 3, false, SelectionTerm)
 		if e != nil || (win.row != nil) != tc.match {
 			t.Fatalf("wrong third round match: %v", e)
 		}

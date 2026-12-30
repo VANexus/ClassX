@@ -1,117 +1,50 @@
-# SaaS 选课服务设计
+# SOCL-X SaaS 架构设计
 
 ## 目标
 
-每个学生独立登录、独立观察课程、独立创建抢课任务。系统在选课前持续记录课程余量，在任务时间到达后按优先级顺序提交，并保留完整审计记录。
+为多学生提供隔离、可恢复、可验证的选课执行服务：每个学生仅通过已核验的教务身份绑定账号、独立观察课程余量、编排定时或捡漏志愿任务，并保留完整提交与对账审计记录。
 
-## 组件
+## 组件与边界
 
-- `Next.js 控制台`：登录、验证码、课程观察表、任务编辑、实时状态。
-- `Go API`：会话管理、课程查询代理、任务 CRUD、队列调度。
-- `SQLite`：用户、加密凭据、会话、课程快照、任务、尝试记录。
-- `Worker`：驻留校园网，负责到点提交；与 API 同进程或独立进程运行。
-- `Observer`：选课前按固定频率查询课程列表，写入只追加的课程快照。
+- **Next.js 16.5.3 控制台（`app/`）**：`AppSessionProvider` 统一维护会话与单条 `Last-Event-ID` SSE；提供登录、教务连接、课程检索/学分估算/志愿编排、任务中心与管理中心。
+- **Go 1.27 控制面（`cmd/socl-control/`、`internal/`）**：身份鉴权（fail-closed 生产配置）、单飞会话协调器、轮次检测、OMS 状态机、UDS `/v3` 客户端与异步归档投递。
+- **纯 Rust `/v3` 执行引擎（`engine/`）**：无数据库/Redis/Mongo 依赖，经 `0600` Unix Domain Socket 接收 `ExecutionRun`，负责 HTTP `Date` 校时、预热连接池、波次表单提交、单调 `seq` 无损事件流、取消墓碑与 `ack` 清理。
+- **PostgreSQL 17**：唯一 ACID 事实源（`users`、`jwxt_accounts`、`sessions`、`jobs`、`job_targets`、`attempts`、`job_events`、`global_settings`、`courses`、`archive_outbox`）。
+- **Redis 7.4**：Streams SSE 事件流、一次性 `GETDEL` 验证码 nonce、接口限流、校时缓存与踢下线 Pub/Sub。
+- **MongoDB 7**：异步解耦归档库（任务卷宗 `job_audit_archives`、余量观测 `seat_observations`、目录快照 `catalog_snapshots`），仅通过 PG `archive_outbox` 写入，异常时自动降级。
 
-## 数据模型
+## 身份与安全
 
-### users
+- 仅接受通过 `FetchStudentProfile(cookie)` 验证的真实学号登录，移除未验证本地注册。
+- 教务凭据与会话使用 HKDF-SHA256 派生密钥加密存储（`v2:` 前缀）；会话 Token 仅存储 SHA-256 哈希。
+- 非 `development` 环境强制要求 `APP_SECRET_KEY` 与 `ADMIN_USERNAMES`，缺失即拒绝启动。
+- 全员轮次探测仅借用活跃管理员会话；所有任务接口严格校验 `user_id` 归属。
 
-- `id`
-- `student_no`（唯一）
-- `password_ciphertext`（AES-GCM，密钥来自环境变量）
-- `session_cookie`
-- `session_expires_at`
-- `created_at`
-- `updated_at`
+## 任务状态机与关键不变量
 
-### course_observations
+核心状态：`draft -> armed -> running_preflight -> running_dispatched -> reconciling -> succeeded | partial | failed | cancelled -> archived`。
 
-- `id`
-- `user_id`
-- `course_code`
-- `course_name`
-- `teacher`
-- `class_id`
-- `schedule_json`
-- `seats`
-- `conflict`
-- `observed_at`
-- `source_window`
+1. **派发前落栅栏**：先写 `dispatched_at` 与 `running_dispatched`，再调用引擎 `/v3/jobs/execute`，每个 `run_id` 最多派发一次。
+2. **部分成功永不被覆盖**：即使取消、熔断、预检失败或重启孤儿恢复（含持续捡漏重武装后），只要存在已成功志愿组，状态必须结算为 `partial` 或 `succeeded`。
+3. **不自动重放 POST**：重启恢复时，未派发孤儿转为 `failed`（有已成功组则 `partial`）；已派发孤儿仅重连 `/v3` 事件流或做只读课表对账。
+4. **分级对账**：`exact_class_id`（精确教学班）→ `fallback_course_schedule`（课程/教师/时间降级确认）→ `unconfirmed`（需人工核对，涵盖 `filled`、`duplicate`、`transport_error`、`invalid_response`、`busy`、`conflict_or_error`）。
+5. **归档代替删除**：已派发、已有 `run_id`、已有 `attempts` 或已成功目标的任务仅允许 `archived`，禁止物理删除。
+6. **冲突替补显式授权**：默认仅在满员（`full`）时切换同组备选；冲突替补需任务显式启用 `fallbackOnConflict`。
 
-约束：同一用户、同一教学班、同一观察时间只写一次。
+## 形式化验证闭环
 
-### jobs
+`specs/quint/` 维护 4 份规约：`job_lifecycle.qnt`、`executor_ipc.qnt`、`round_clock_session.qnt`、`auth_tenant.qnt`。
 
-- `id`
-- `user_id`
-- `name`
-- `fire_at`
-- `status`：`draft / armed / running / succeeded / partial / failed / cancelled`
-- `created_at`
-- `updated_at`
+验证流水线（`scripts/verify-formal.sh`）：
+1. `quint typecheck` 与 `quint test` 单元测试。
+2. `quint run --backend rust` 随机模拟。
+3. `quint compile --target tlaplus` 生成 `specs/tla/*.tla`。
+4. `quint verify --backend apalache` 符号有界模型检查。
+5. TLC（`tla2tools.jar`）强/弱公平性（`WF_vars` / `SF_vars`）活性与安全性穷举检查。
+6. 确定性 ITF 轨迹导出并由 Go (`internal/conformance`) 与 Rust (`engine/tests/itf_conformance.rs`) 回放校验。
 
-### job_targets
+## 运维与回滚
 
-- `id`
-- `job_id`
-- `priority`
-- `group_key`（同一课程只能成功一次）
-- `class_id`
-- `endpoint`
-- `status`：`pending / submitted / skipped / failed`
-- `last_error`
-- `updated_at`
-
-唯一约束：`(job_id, group_key)`。
-
-### attempts
-
-- `id`
-- `job_id`
-- `target_id`
-- `requested_at`
-- `response_code`
-- `success`
-- `message`
-- `latency_ms`
-
-## 队列规则
-
-1. 任务到达 `fire_at` 后，Worker 原子认领，只允许一个执行者。
-2. 按 `priority` 顺序执行；同一 `group_key` 成功后跳过后续备选。
-3. 只有明确“人数已满”才切换同组备选；登录失效、冲突、网络异常立即停止并告警。
-4. 每次尝试先写 `attempts`，再更新 `job_targets`，崩溃后可以恢复。
-5. 已完成分组持久化；API、Worker、重启都不能重复提交已完成分组。
-6.  fire 前重新验证会话、时钟和课程余量；会话失效时不提交。
-
-## 观察与抢课
-
-- Observer 在选课前记录每门课程的余量、冲突、时间和教学班 ID。
-- 任务可以使用最新快照重新排序，但不得在未确认的情况下替换用户指定的教学班。
-- 到点提交使用校园网直连、长连接、连接池和禁用代理的 HTTP Transport。
-- 控制台展示预计延迟、会话有效期、最近观察时间、队列进度和每次尝试结果。
-
-## 登录与安全
-
-- 用户输入学号和密码；验证码由教务系统生成，控制台展示图片，由用户填写。
-- 密码只以 AES-GCM 密文落库；日志、API 响应、前端状态都不返回明文。
-- Session cookie 按用户隔离，设置过期时间并定期验证。
-- 所有任务操作校验用户归属；管理接口单独鉴权。
-- 验证码、Cookie、密码和授权头不进入日志。
-
-## 稳定性
-
-- 启动时检查数据库迁移、时区、系统时钟和校园网路由。
-- Worker 使用单飞锁防止重复调度。
-- 优雅停机时停止认领新任务，等待当前 HTTP 请求结束。
-- 状态文件或数据库提交失败时停止后续提交，避免不确定性扩散。
-- 控制台轮询失败只显示错误，不影响 Worker。
-
-## 实施顺序
-
-1. 将当前单用户队列抽象成 `users / jobs / job_targets / attempts`。
-2. 增加 SQLite 迁移和加密凭据存储。
-3. 增加验证码登录流程与 Session 生命周期。
-4. 增加 Observer 和课程快照查询 API。
-5. 增加多用户任务归属校验与限流。
-6. 增加真实环境回归：登录、观察、退课、单门提交、满员备选、会话过期、重启幂等。
+- 全栈容器部署：`tools/deploy-docker.sh`（带 `flock`、`:rollback` 镜像标签、`/api/readyz` 与 `/api/engine/health` JSON 校验及 401 鉴权检查）。
+- 分路台前端部署：`tools/deploy-classx.sh`（保留 `/ClassX` 前缀、单版本静态资源迁移、自动清理旧版本至最近 3 版与回滚健康校验）。
+- 全量门禁：`scripts/verify-all.sh`。

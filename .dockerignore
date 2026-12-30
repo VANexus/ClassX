@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+!.env.example
+node_modules
+.next
+engine/target
+specs/itf
+*.db
+*.db-shm
+*.db-wal
+recon
+.ocr-venv
+socl-control
+socl-engine

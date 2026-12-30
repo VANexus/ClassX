@@ -11,23 +11,29 @@ const (
 	quickPeriod = 80 * time.Millisecond
 )
 
-// Share only a one-shot notification, never an ID, cookie or decision about
-// eligibility. Use the published time, not each job's corrected local clock.
+// roundKey identifies a published round window (not per-account corrected time).
 type roundKey struct {
 	at     int64
 	number int
 }
+
 type roundNotice struct {
 	ready chan struct{}
 	users int
 	once  sync.Once
 }
 
+type roundSlot struct {
+	busy bool
+	next time.Time
+}
+
+// roundPacer scopes busy/cooldown state PER roundKey so denial or slowness in one round
+// never starves discovery in another round.
 type roundPacer struct {
 	mu      sync.Mutex
 	waiters map[roundKey]*roundNotice
-	next    time.Time
-	busy    bool
+	slots   map[roundKey]*roundSlot
 }
 
 func (p *roundPacer) join(key roundKey) (*roundNotice, func()) {
@@ -48,35 +54,49 @@ func (p *roundPacer) join(key roundKey) (*roundNotice, func()) {
 		group.users--
 		if group.users == 0 {
 			delete(p.waiters, key)
+			if s := p.slots[key]; s != nil && !s.busy {
+				delete(p.slots, key)
+			}
 		}
 	}
 }
 
-// At most one additional read per slot across all jobs. Allow scheduler
-// jitter without letting a late wakeup cause a burst of catch-up reads.
-func (p *roundPacer) take(now time.Time) bool {
+func (p *roundPacer) slotLocked(key roundKey) *roundSlot {
+	if p.slots == nil {
+		p.slots = make(map[roundKey]*roundSlot)
+	}
+	s := p.slots[key]
+	if s == nil {
+		s = &roundSlot{}
+		p.slots[key] = s
+	}
+	return s
+}
+
+func (p *roundPacer) take(key roundKey, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.busy || now.Before(p.next) {
+	s := p.slotLocked(key)
+	if s.busy || now.Before(s.next) {
 		return false
 	}
-	p.busy = true
-	p.next = now.Add(quickPeriod * 3 / 4)
+	s.busy = true
+	s.next = now.Add(quickPeriod * 3 / 4)
 	return true
 }
 
-func (p *roundPacer) finish(extra bool, until time.Time) {
+func (p *roundPacer) finish(key roundKey, extra bool, until time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	s := p.slotLocked(key)
 	if extra {
-		p.busy = false
+		s.busy = false
 	}
-	if until.After(p.next) {
-		p.next = until
+	if until.After(s.next) {
+		s.next = until
 	}
 }
 
-// Missed slots are skipped. Never skip T itself, including after a slow read.
 func nextRoundProbe(opens, started, now time.Time) time.Duration {
 	elapsed := now.Sub(opens)
 	if started.Before(opens) && elapsed >= 0 {
@@ -90,8 +110,6 @@ func nextRoundProbe(opens, started, now time.Time) time.Duration {
 	}
 	if elapsed < quickWindow {
 		next := ((elapsed+quickWindow)/quickPeriod+1)*quickPeriod - quickWindow
-		// If T landed just before the school enabled the link, make the
-		// first follow-up at T+40ms, then T+120ms, T+200ms, etc.
 		if elapsed >= 0 {
 			half := quickPeriod / 2
 			next = ((elapsed+half)/quickPeriod)*quickPeriod + half
@@ -104,7 +122,6 @@ func nextRoundProbe(opens, started, now time.Time) time.Duration {
 		}
 		return next - elapsed
 	}
-	// Retain the previous one-second cadence after the short window.
 	const grace = 60 * time.Millisecond
 	wait := time.Second - (elapsed-grace)%time.Second
 	if wait < time.Second/2 {
@@ -113,8 +130,6 @@ func nextRoundProbe(opens, started, now time.Time) time.Duration {
 	return wait
 }
 
-// A sibling finding the entrance can wake a waiting task once. This never
-// interrupts a failure backoff, and each task must check its own portal.
 func waitForNotice(ctx context.Context, d time.Duration, ready <-chan struct{}) (bool, error) {
 	if d <= 0 {
 		return false, ctx.Err()

@@ -1,5 +1,7 @@
 use bytes::Bytes;
 use socket2::{SockRef, TcpKeepalive};
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -107,10 +109,32 @@ pub enum PoolError {
     Timeout,
 }
 
+/// Transport seam for submitting baked HTTP POST frames (real TCP or deterministic mock).
+pub trait SubmitTransport: Send {
+    fn warm_up(&mut self) -> Pin<Box<dyn Future<Output = Result<(), PoolError>> + Send + '_>>;
+    fn send_baked(
+        &mut self,
+        frame: &Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<RawHttpResponse, PoolError>> + Send + '_>>;
+}
+
 pub struct RawHttpConn {
     target: HttpTarget,
     stream: Option<TcpStream>,
     read_buf: Vec<u8>,
+}
+
+impl SubmitTransport for RawHttpConn {
+    fn warm_up(&mut self) -> Pin<Box<dyn Future<Output = Result<(), PoolError>> + Send + '_>> {
+        Box::pin(RawHttpConn::warm_up(self))
+    }
+    fn send_baked(
+        &mut self,
+        frame: &Bytes,
+    ) -> Pin<Box<dyn Future<Output = Result<RawHttpResponse, PoolError>> + Send + '_>> {
+        let frame = frame.clone();
+        Box::pin(async move { RawHttpConn::send_baked(self, &frame).await })
+    }
 }
 
 impl RawHttpConn {
@@ -125,7 +149,7 @@ impl RawHttpConn {
     pub async fn warm_up(&mut self) -> Result<(), PoolError> {
         if let Some(stream) = self.stream.as_ref() {
             // Only reconnect before writing a new frame, never after a write.
-            if matches!(stream.try_read(&mut [0u8;1]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+            if matches!(stream.try_read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
             {
                 return Ok(());
             }
@@ -186,10 +210,10 @@ impl RawHttpConn {
         };
 
         let header_str = String::from_utf8_lossy(&self.read_buf[..header_end]).into_owned();
-        let status_code = parse_status_code(&header_str)?;
+        let (http_ver, status_code) = parse_status_line(&header_str)?;
         let mut content_length: Option<usize> = None;
         let mut is_chunked = false;
-        let mut close_conn = false;
+        let mut close_conn = http_ver == "HTTP/1.0";
 
         for line in header_str.lines().skip(1) {
             if let Some((k, v)) = line.split_once(':') {
@@ -197,18 +221,26 @@ impl RawHttpConn {
                 let v = v.trim();
                 match k.as_str() {
                     "content-length" => {
+                        let parsed_len: usize = v
+                            .parse()
+                            .map_err(|_| PoolError::Protocol("bad length".into()))?;
+                        if let Some(prev) = content_length
+                            && prev != parsed_len
+                        {
+                            return Err(PoolError::Protocol("conflicting content-length".into()));
+                        }
                         if content_length.is_some() {
                             return Err(PoolError::Protocol("duplicate length".into()));
                         }
-                        content_length = Some(
-                            v.parse()
-                                .map_err(|_| PoolError::Protocol("bad length".into()))?,
-                        );
+                        content_length = Some(parsed_len);
                     }
                     "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => {
-                        is_chunked = true
+                        is_chunked = true;
                     }
                     "connection" if v.eq_ignore_ascii_case("close") => close_conn = true,
+                    "connection" if v.eq_ignore_ascii_case("keep-alive") && http_ver == "HTTP/1.0" => {
+                        close_conn = false;
+                    }
                     _ => {}
                 }
             }
@@ -217,6 +249,16 @@ impl RawHttpConn {
         if is_chunked && content_length.is_some() {
             return Err(PoolError::Protocol("ambiguous framing".into()));
         }
+
+        // RFC 9112: 1xx, 204, and 304 responses MUST NOT carry a body.
+        if (100..200).contains(&status_code) || status_code == 204 || status_code == 304 {
+            return Ok(RawHttpResponse {
+                status_code,
+                body: String::new(),
+                close_conn,
+            });
+        }
+
         let body_bytes = if let Some(len) = content_length {
             if len > 1 << 20 {
                 return Err(PoolError::Protocol("response too large".into()));
@@ -232,25 +274,36 @@ impl RawHttpConn {
             }
             let end = (header_end + len).min(self.read_buf.len());
             self.read_buf[header_end..end].to_vec()
-        } else {
-            // A partial JSON prefix must never acknowledge a state-changing request.
-            if !is_chunked {
-                close_conn = true;
-            }
+        } else if is_chunked {
+            let mut decoder = ChunkDecoder::new();
+            let mut cursor = header_end;
             loop {
-                let data = &self.read_buf[header_end..];
-                if data.len() > 1 << 20 {
+                if self.read_buf.len() - header_end > 1 << 20 {
                     return Err(PoolError::Protocol("response too large".into()));
                 }
-                if is_chunked && let Some(body) = decode_chunked(data)? {
+                if let Some(body) = decoder.feed(&self.read_buf, &mut cursor)? {
                     break body;
                 }
-                let n = stream.read(&mut tmp).await?;
+                let n = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut tmp))
+                    .await
+                    .map_err(|_| PoolError::Timeout)??;
                 if n == 0 {
-                    if is_chunked {
-                        return Err(PoolError::Protocol("truncated chunks".into()));
-                    }
-                    break data.to_vec();
+                    return Err(PoolError::Protocol("truncated chunks".into()));
+                }
+                self.read_buf.extend_from_slice(&tmp[..n]);
+            }
+        } else {
+            // Read until EOF with explicit per-read timeout.
+            close_conn = true;
+            loop {
+                if self.read_buf.len() - header_end > 1 << 20 {
+                    return Err(PoolError::Protocol("response too large".into()));
+                }
+                let n = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut tmp))
+                    .await
+                    .map_err(|_| PoolError::Timeout)??;
+                if n == 0 {
+                    break self.read_buf[header_end..].to_vec();
                 }
                 self.read_buf.extend_from_slice(&tmp[..n]);
             }
@@ -264,58 +317,101 @@ impl RawHttpConn {
     }
 }
 
-fn parse_status_code(headers: &str) -> Result<u16, PoolError> {
+fn parse_status_line(headers: &str) -> Result<(String, u16), PoolError> {
     let first = headers
         .lines()
         .next()
         .ok_or_else(|| PoolError::Protocol("empty status line".into()))?;
     let mut parts = first.split_whitespace();
-    let _ver = parts.next();
+    let ver = parts
+        .next()
+        .ok_or_else(|| PoolError::Protocol("missing http version".into()))?;
     let code = parts
         .next()
         .ok_or_else(|| PoolError::Protocol("missing status code".into()))?;
-    code.parse()
-        .map_err(|_| PoolError::Protocol(format!("bad status code: {code}")))
+    let status = code
+        .parse()
+        .map_err(|_| PoolError::Protocol(format!("bad status code: {code}")))?;
+    Ok((ver.to_string(), status))
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, PoolError> {
-    let mut out = Vec::new();
-    while let Some(end) = data.windows(2).position(|w| w == b"\r\n") {
-        let line = String::from_utf8_lossy(&data[..end]);
-        let len = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| PoolError::Protocol("bad chunk size".into()))?;
-        data = &data[end + 2..];
-        if len == 0 {
-            // Consume the complete trailer section before reusing the socket.
-            return Ok(
-                (data.starts_with(b"\r\n") || data.windows(4).any(|w| w == b"\r\n\r\n"))
-                    .then_some(out),
-            );
+/// Incremental O(N) chunked transfer decoder.
+struct ChunkDecoder {
+    out: Vec<u8>,
+    expect_size: Option<usize>,
+    done_zero: bool,
+}
+
+impl ChunkDecoder {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            expect_size: None,
+            done_zero: false,
         }
-        if len > 1 << 20 {
-            return Err(PoolError::Protocol("chunk too large".into()));
-        }
-        if data.len() < len + 2 {
-            return Ok(None);
-        }
-        if &data[len..len + 2] != b"\r\n" {
-            return Err(PoolError::Protocol("bad chunk terminator".into()));
-        }
-        out.extend_from_slice(&data[..len]);
-        data = &data[len + 2..];
     }
-    Ok(None)
+
+    fn feed(&mut self, buf: &[u8], cursor: &mut usize) -> Result<Option<Vec<u8>>, PoolError> {
+        loop {
+            let data = &buf[*cursor..];
+            if self.done_zero {
+                if data.starts_with(b"\r\n") {
+                    *cursor += 2;
+                    return Ok(Some(std::mem::take(&mut self.out)));
+                }
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    *cursor += pos + 4;
+                    return Ok(Some(std::mem::take(&mut self.out)));
+                }
+                return Ok(None);
+            }
+            if let Some(len) = self.expect_size {
+                if data.len() < len + 2 {
+                    return Ok(None);
+                }
+                if &data[len..len + 2] != b"\r\n" {
+                    return Err(PoolError::Protocol("bad chunk terminator".into()));
+                }
+                self.out.extend_from_slice(&data[..len]);
+                *cursor += len + 2;
+                self.expect_size = None;
+                continue;
+            }
+            let Some(end) = data.windows(2).position(|w| w == b"\r\n") else {
+                return Ok(None);
+            };
+            let line = String::from_utf8_lossy(&data[..end]);
+            let len = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| PoolError::Protocol("bad chunk size".into()))?;
+            if len > 1 << 20 {
+                return Err(PoolError::Protocol("chunk too large".into()));
+            }
+            *cursor += end + 2;
+            if len == 0 {
+                self.done_zero = true;
+            } else {
+                self.expect_size = Some(len);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn decode_chunked_for_test(data: &[u8]) -> Result<Option<Vec<u8>>, PoolError> {
+    let mut dec = ChunkDecoder::new();
+    let mut cur = 0;
+    dec.feed(data, &mut cur)
 }
 
 #[test]
 fn incomplete_chunks_cannot_confirm_success() {
     let partial = b"10\r\n{\"success\":true}\r\n";
-    assert!(decode_chunked(partial).unwrap().is_none());
-    assert!(decode_chunked(b"xyz\r\n").is_err());
+    assert!(decode_chunked_for_test(partial).unwrap().is_none());
+    assert!(decode_chunked_for_test(b"xyz\r\n").is_err());
     let mut complete = partial.to_vec();
     complete.extend_from_slice(b"0\r\n\r\n");
     assert_eq!(
-        decode_chunked(&complete).unwrap().unwrap(),
+        decode_chunked_for_test(&complete).unwrap().unwrap(),
         br#"{"success":true}"#
     );
 }

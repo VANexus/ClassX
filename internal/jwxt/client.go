@@ -17,14 +17,33 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
-	"socl-x/internal/store"
 )
 
+// CourseRow is a pure protocol record returned by SyncCourses and ImportReconCSV.
+type CourseRow struct {
+	Category     string
+	Endpoint     string
+	CourseCode   string
+	CourseName   string
+	Teacher      string
+	ScheduleRaw  string
+	Room         string
+	Campus       string
+	Credits      string
+	CreditsNum   float64
+	Module       string
+	CourseType   string
+	Capacity     int
+	Seats        int
+	ConflictText string
+	ClassID      string
+	ObservedAt   int64
+}
+
 type Client struct {
-	BaseURL       string
-	http          *http.Client
-	sf            singleflight.Group
-	sessionChecks singleflight.Group
+	BaseURL string
+	http    *http.Client
+	sf      singleflight.Group
 
 	ocrPython  string
 	ocrTimeout time.Duration
@@ -44,7 +63,7 @@ func NewClient(baseURL string) *Client {
 		http: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
-				Proxy:               nil, // Campus direct link; never use HTTP_PROXY/mihomo
+				Proxy:               nil, // Campus direct link; never use HTTP_PROXY/HTTPS_PROXY
 				MaxIdleConns:        20,
 				MaxIdleConnsPerHost: 20,
 				IdleConnTimeout:     45 * time.Second,
@@ -106,6 +125,9 @@ func (c *Client) Login(ctx context.Context, tempSession, studentNo, password, ca
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+		return "", ErrLoginBlocked
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	text := string(body)
 
@@ -154,6 +176,9 @@ func (c *Client) FetchStudentProfile(ctx context.Context, cookie string) (studen
 		return "", ""
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", ""
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	text := string(body)
 	if m := nameAndIDRe.FindStringSubmatch(text); len(m) >= 3 {
@@ -169,13 +194,13 @@ var ErrCredentials = errors.New("学号或密码错误")
 var ErrLoginBlocked = errors.New("账号已锁定、禁用或不存在")
 
 func (c *Client) CheckSession(ctx context.Context, cookie string) (bool, string) {
-	if err := c.verifySession(ctx, cookie); err != nil {
+	if err := c.VerifySession(ctx, cookie); err != nil {
 		return false, err.Error()
 	}
 	return true, "会话有效"
 }
 
-func (c *Client) verifySession(ctx context.Context, cookie string) error {
+func (c *Client) VerifySession(ctx context.Context, cookie string) error {
 	body, err := c.selectionGET(ctx, cookie, listPath, "/framework/xsMain.jsp", false)
 	if err != nil {
 		return err
@@ -219,8 +244,6 @@ type dataTablesResp struct {
 	} `json:"aaData"`
 }
 
-// These are the xq options on the university's course search page. Unlisted
-// codes stay unknown, even if the room looks familiar.
 var campusNames = map[string]string{
 	"1": "广州校区",
 	"2": "佛山校区",
@@ -232,9 +255,7 @@ var campusNames = map[string]string{
 	"8": "广东水利电力职业技术学院",
 }
 
-// Different course lists send the same field as a number or a string.
-// Keep fractional credits and distinguish a missing value from zero.
-func catalogNumber(value any) string {
+func catalogNumber(value any) (string, float64) {
 	var n float64
 	switch v := value.(type) {
 	case float64:
@@ -243,15 +264,15 @@ func catalogNumber(value any) string {
 		var err error
 		n, err = strconv.ParseFloat(strings.TrimSpace(v), 64)
 		if err != nil {
-			return ""
+			return "", 0
 		}
 	default:
-		return ""
+		return "", 0
 	}
 	if n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
-		return ""
+		return "", 0
 	}
-	return strconv.FormatFloat(n, 'f', -1, 64)
+	return strconv.FormatFloat(n, 'f', -1, 64), n
 }
 
 func anyToInt(v any) int {
@@ -266,12 +287,12 @@ func anyToInt(v any) int {
 	}
 }
 
-func (c *Client) SyncCourses(ctx context.Context, userID, cookie string) ([]store.Course, error) {
-	v, err, _ := c.sf.Do(userID, func() (any, error) {
+func (c *Client) SyncCourses(ctx context.Context, key, cookie string) ([]CourseRow, error) {
+	v, err, _ := c.sf.Do(key, func() (any, error) {
 		if _, err := c.enterSelectionContext(ctx, cookie, time.Now()); err != nil {
 			return nil, err
 		}
-		var all []store.Course
+		var all []CourseRow
 		now := time.Now().UnixMilli()
 		for _, ep := range endpoints {
 			start := 0
@@ -291,23 +312,40 @@ func (c *Client) SyncCourses(ctx context.Context, userID, cookie string) ([]stor
 				req.Header.Set("User-Agent", "Mozilla/5.0")
 				resp, err := c.http.Do(req)
 				if err != nil {
-					return nil, err
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, ErrPortalTemporary
 				}
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+				body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 				resp.Body.Close()
-				if resp.StatusCode != http.StatusOK || strings.Contains(string(body), "登录") {
-					return nil, errors.New("会话已失效，请重新登录教务系统")
+				if readErr != nil {
+					return nil, ErrPortalTemporary
+				}
+				if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode/100 == 3 {
+					return nil, ErrSession
+				}
+				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+					return nil, ErrPortalDenied
+				}
+				if resp.StatusCode != http.StatusOK {
+					return nil, ErrPortalTemporary
+				}
+				sBody := string(body)
+				if strings.Contains(sBody, "LoginToXkLdap") || strings.Contains(sBody, "SafeCodeImg") || strings.Contains(sBody, "请先登录") || strings.Contains(sBody, "会话已过期") {
+					return nil, ErrSession
 				}
 				var dt dataTablesResp
 				if err := json.Unmarshal(body, &dt); err != nil {
-					break
+					return nil, fmt.Errorf("课程列表解析失败 (%s): %w", ep.Oper, err)
 				}
 				for _, row := range dt.AAData {
 					if row.Jx0404id == "" {
 						continue
 					}
-					all = append(all, store.Course{
-						UserID:       userID,
+					xqStr, _ := catalogNumber(row.Xqid)
+					xfStr, xfNum := catalogNumber(row.Xf)
+					all = append(all, CourseRow{
 						Category:     ep.Category,
 						Endpoint:     ep.Oper,
 						CourseCode:   row.Kch,
@@ -315,8 +353,9 @@ func (c *Client) SyncCourses(ctx context.Context, userID, cookie string) ([]stor
 						Teacher:      strings.TrimSuffix(row.Skls, ","),
 						ScheduleRaw:  row.Sksj,
 						Room:         row.Skdd,
-						Campus:       campusNames[catalogNumber(row.Xqid)],
-						Credits:      catalogNumber(row.Xf),
+						Campus:       campusNames[xqStr],
+						Credits:      xfStr,
+						CreditsNum:   xfNum,
 						Module:       strings.TrimSpace(row.Kcmbmc),
 						CourseType:   strings.TrimSpace(row.Szkcflmc),
 						Capacity:     anyToInt(row.Xxrs),
@@ -337,7 +376,7 @@ func (c *Client) SyncCourses(ctx context.Context, userID, cookie string) ([]stor
 	if err != nil {
 		return nil, err
 	}
-	return v.([]store.Course), nil
+	return v.([]CourseRow), nil
 }
 
 func categoryToEndpoint(category string) string {
@@ -355,7 +394,7 @@ func categoryToEndpoint(category string) string {
 	}
 }
 
-func ImportReconCSV(userID, path string) ([]store.Course, error) {
+func ImportReconCSV(path string) ([]CourseRow, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -370,15 +409,14 @@ func ImportReconCSV(userID, path string) ([]store.Course, error) {
 		return nil, nil
 	}
 	now := time.Now().UnixMilli()
-	out := make([]store.Course, 0, len(rows)-1)
+	out := make([]CourseRow, 0, len(rows)-1)
 	for _, row := range rows[1:] {
 		if len(row) < 10 {
 			continue
 		}
 		capN, _ := strconv.Atoi(row[6])
 		seatN, _ := strconv.Atoi(row[7])
-		out = append(out, store.Course{
-			UserID:       userID,
+		out = append(out, CourseRow{
 			Category:     row[0],
 			Endpoint:     categoryToEndpoint(row[0]),
 			CourseCode:   row[1],

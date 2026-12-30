@@ -1,10 +1,33 @@
 use crate::pool::parse_http_target;
-use crate::types::CalibrationResult;
+use crate::types::{CalibrationResult, now_unix_ms};
 use chrono::DateTime;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+pub trait Clock: Send + Sync {
+    fn now_unix_ms(&self) -> i64;
+    fn monotonic_now(&self) -> Instant;
+    fn sleep(&self, dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix_ms(&self) -> i64 {
+        now_unix_ms()
+    }
+    fn monotonic_now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep(dur))
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ClockError {
@@ -34,18 +57,16 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
         format!("{}/", parsed.base_path)
     };
     let req = format!(
-        "HEAD {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: socl-engine/0.1\r\nConnection: keep-alive\r\n\r\n",
+        "HEAD {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: socl-engine/0.2\r\nConnection: keep-alive\r\n\r\n",
         parsed.host_header
     );
 
     let mut rtts_us = Vec::with_capacity(n);
-
     let mut edge_offsets_ms = Vec::new();
     let mut prev_sample: Option<(i64, f64)> = None;
     let mut buf = vec![0u8; 4096];
 
     // A larger correction needs two consistent, consecutive second boundaries.
-    // Stay within the 40 s scheduling handoff window even for a fast server.
     let mut verify_skew = false;
     for i in 0..n + 22 {
         let mut attempt_ok = false;
@@ -56,6 +77,7 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
                 stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
                 let _ = stream.set_nodelay(true);
                 stream.write_all(req.as_bytes()).await?;
+                prev_sample = None;
             }
 
             let mut total = 0usize;
@@ -85,6 +107,7 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
             if closed_early {
                 stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
                 let _ = stream.set_nodelay(true);
+                prev_sample = None;
                 continue;
             }
 
@@ -94,6 +117,7 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
 
             let headers = String::from_utf8_lossy(&buf[..header_end]);
             let status = headers.split_ascii_whitespace().nth(1);
+            let unexpected_trailing = total > header_end;
             if matches!(
                 status,
                 Some("200" | "204" | "301" | "302" | "303" | "307" | "308")
@@ -107,10 +131,13 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
                 let local_mid_ms = (t0_wall + t1_wall) / 2.0;
                 rtts_us.push(rtt_us);
                 if let Some((prev_sec, prev_mid)) = prev_sample {
-                    if server_sec < prev_sec || server_sec > prev_sec + 1 {
+                    if server_sec < prev_sec {
                         return Err(ClockError::NoSamples);
                     }
-                    if server_sec == prev_sec + 1
+                    if server_sec > prev_sec + 1 {
+                        // A pause or backend node hop skipped a second boundary; reset pairing.
+                        prev_sample = Some((server_sec, local_mid_ms));
+                    } else if server_sec == prev_sec + 1
                         && (0.0..=200.0).contains(&(local_mid_ms - prev_mid))
                     {
                         let offset = server_sec as f64 * 1000.0 - (prev_mid + local_mid_ms) / 2.0;
@@ -119,19 +146,22 @@ pub async fn calibrate(target_url: &str, samples: usize) -> Result<CalibrationRe
                         }
                         verify_skew |= offset.abs() > 5_000.0;
                         edge_offsets_ms.push(offset);
+                        prev_sample = Some((server_sec, local_mid_ms));
+                    } else {
+                        prev_sample = Some((server_sec, local_mid_ms));
                     }
+                } else {
+                    prev_sample = Some((server_sec, local_mid_ms));
                 }
-                prev_sample = Some((server_sec, local_mid_ms));
             } else {
                 prev_sample = None;
             }
-            if let Some(conn) = extract_header(&headers, "connection")
-                && conn.eq_ignore_ascii_case("close")
-            {
-                if i + 1 < n || verify_skew {
-                    stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
-                    let _ = stream.set_nodelay(true);
-                }
+            let conn_close = extract_header(&headers, "connection")
+                .is_some_and(|c| c.eq_ignore_ascii_case("close"));
+            if (conn_close || unexpected_trailing) && (i + 1 < n || verify_skew) {
+                stream = TcpStream::connect((parsed.host.as_str(), parsed.port)).await?;
+                let _ = stream.set_nodelay(true);
+                prev_sample = None;
             }
             attempt_ok = true;
             break;

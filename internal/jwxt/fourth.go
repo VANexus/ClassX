@@ -10,8 +10,7 @@ import (
 	"golang.org/x/net/html"
 )
 
-// Only the published selection window for this term is eligible, never a
-// withdrawal window or a similarly named batch from another semester.
+// SelectionTerm is the default semester when callers leave term empty.
 const SelectionTerm = "2026-2027-2"
 
 var roundNames = map[int]*regexp.Regexp{
@@ -35,37 +34,48 @@ func parseCampusTime(s string) (time.Time, error) {
 	return time.ParseInLocation(layout, s, campusTime)
 }
 
+func windowEnd(raw string, end time.Time) time.Time {
+	if len(raw) == 19 {
+		return end.Add(time.Second)
+	}
+	return end.Add(time.Minute)
+}
+
 func fourthRound(doc *html.Node, at time.Time) (roundWindow, error) {
-	return findWindow(doc, at, 4, true)
+	return findWindow(doc, at, 4, true, SelectionTerm)
 }
 
-// Schedule discovery includes unpublished-entry future windows. Submission
-// only accepts a window containing the requested instant.
-func findWindow(doc *html.Node, at time.Time, number int, includeFuture bool) (roundWindow, error) {
-	return matchWindow(doc, at, number, includeFuture, false)
+func findWindow(doc *html.Node, at time.Time, number int, includeFuture bool, term string) (roundWindow, error) {
+	return matchWindow(doc, at, number, includeFuture, false, term)
 }
 
-func matchWindow(doc *html.Node, at time.Time, number int, includeFuture, next bool) (roundWindow, error) {
-	var result roundWindow
+func matchWindow(doc *html.Node, at time.Time, number int, includeFuture, next bool, term string) (roundWindow, error) {
+	if term == "" {
+		term = SelectionTerm
+	}
 	pattern := roundNames[number]
 	if pattern == nil {
-		return result, errRoundFormat
+		return roundWindow{}, errRoundFormat
 	}
 	recognized := false
+	var matches []roundWindow
 	for table := range doc.Descendants() {
 		if table.Type != html.ElementNode || table.Data != "table" {
 			continue
 		}
 		var columns map[string]int
 		for row := range table.Descendants() {
-			if row.Data != "tr" {
+			if row.Type != html.ElementNode || row.Data != "tr" {
 				continue
 			}
 			var cells []string
 			for cell := row.FirstChild; cell != nil; cell = cell.NextSibling {
-				if cell.Data == "th" || cell.Data == "td" {
+				if cell.Type == html.ElementNode && (cell.Data == "th" || cell.Data == "td") {
 					cells = append(cells, pageText(cell))
 				}
+			}
+			if len(cells) == 0 {
+				continue
 			}
 			if columns == nil {
 				cols := map[string]int{}
@@ -88,38 +98,55 @@ func matchWindow(doc *html.Node, at time.Time, number int, includeFuture, next b
 				return ""
 			}
 			name := strings.ReplaceAll(get("选课名称"), " ", "")
-			if get("学年学期") != SelectionTerm || !pattern.MatchString(name) || strings.Contains(name, "退课") && !strings.Contains(name, "选课") {
+			if get("学年学期") != term || !pattern.MatchString(name) || (strings.Contains(name, "退课") && !strings.Contains(name, "选课")) {
 				continue
 			}
-			start, e1 := parseCampusTime(get("选课开始时间"))
-			end, e2 := parseCampusTime(get("选课结束时间"))
+			startRaw, endRaw := get("选课开始时间"), get("选课结束时间")
+			start, e1 := parseCampusTime(startRaw)
+			end, e2 := parseCampusTime(endRaw)
 			if e1 != nil || e2 != nil || !end.After(start) {
 				return roundWindow{}, errRoundFormat
 			}
-			if at.After(end) || (!includeFuture && at.Before(start)) {
+			endBound := windowEnd(endRaw, end)
+			if !at.Before(endBound) || (!includeFuture && at.Before(start)) {
 				continue
 			}
 			if next && !start.After(at) {
 				continue
 			}
-			if includeFuture && result.row != nil && start.After(result.end) {
-				continue
-			}
-			if result.row != nil && (!includeFuture || !end.Before(result.start)) {
-				return roundWindow{}, errRoundFormat
-			}
-			result = roundWindow{row, start, end}
+			matches = append(matches, roundWindow{row: row, start: start, end: end})
 		}
 	}
 	if !recognized {
 		return roundWindow{}, errRoundFormat
 	}
-	return result, nil
+	if len(matches) == 0 {
+		return roundWindow{}, nil
+	}
+	// Order-independent selection & ambiguity detection:
+	// pick the earliest window and fail if any other match overlaps it.
+	best := matches[0]
+	for _, m := range matches[1:] {
+		if m.start.Before(best.start) {
+			best = m
+		}
+	}
+	for _, m := range matches {
+		if m.row == best.row {
+			continue
+		}
+		if !m.start.After(best.end) && !m.end.Before(best.start) {
+			return roundWindow{}, errRoundFormat
+		}
+	}
+	return best, nil
 }
 
-// The next-round setting chooses the earliest unambiguous future window.
-// It never silently arms a task for an already open round.
-func (c *Client) PublishedRound(ctx context.Context, cookie string, number int, next bool, at time.Time) (int, int64, error) {
+func (c *Client) PublishedRound(ctx context.Context, cookie string, number int, next bool, at time.Time, term ...string) (int, int64, error) {
+	selectedTerm := SelectionTerm
+	if len(term) > 0 && term[0] != "" {
+		selectedTerm = term[0]
+	}
 	body, err := c.selectionGET(ctx, cookie, listPath, "/framework/xsMain.jsp", false)
 	if err != nil {
 		return 0, 0, err
@@ -134,14 +161,14 @@ func (c *Client) PublishedRound(ctx context.Context, cookie string, number int, 
 		if !next && n != number {
 			continue
 		}
-		w, e := matchWindow(doc, at, n, true, next)
+		w, e := matchWindow(doc, at, n, true, next, selectedTerm)
 		if e != nil {
 			return 0, 0, e
 		}
 		if w.row == nil {
 			continue
 		}
-		if w.start.Equal(start) {
+		if selected != 0 && w.start.Equal(start) {
 			return 0, 0, errRoundFormat
 		}
 		if selected == 0 || w.start.Before(start) {

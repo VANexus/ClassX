@@ -1,7 +1,7 @@
 export type ParsedSlot = {
   day: number; // 1..7 (Mon..Sun)
-  startPeriod: number; // 1..12
-  endPeriod: number; // 1..12
+  startPeriod: number; // 1..15
+  endPeriod: number; // 1..15
   weekLabel: string;
   weekMask: number;
 };
@@ -18,10 +18,11 @@ const DAY_MAP: Record<string, number> = {
 };
 
 export const DAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] as const;
+export const SCHEDULE_SEPARATOR_RE = /<br\s*\/?>|[\n\r+＋;；]/i;
 
 export function parseScheduleSlots(raw: string): ParsedSlot[] {
   if (!raw) return [];
-  const parts = raw.split(/<br\s*\/?>|[\n\r+＋;；]/i);
+  const parts = raw.split(SCHEDULE_SEPARATOR_RE);
   const slots: ParsedSlot[] = [];
 
   for (const rawPart of parts) {
@@ -34,12 +35,23 @@ export function parseScheduleSlots(raw: string): ParsedSlot[] {
     if (day === 0) continue;
 
     const wm = p.match(/(\d+(?:\s*[-~至]\s*\d+)?(?:\s*[,，、]\s*\d+(?:\s*[-~至]\s*\d+)?)*)\s*([单双])?周(?:[（(]([单双])周?[）)])?/);
-    const parity = wm?.[2] || wm?.[3] || p.match(/([单双])周/)?.[1] || "";
-    const weeks = wm?.[1] ?? "1-20";
+    let weeks = "1-20";
+    let parity = "";
+    if (wm) {
+      weeks = wm[1];
+      parity = wm[2] || wm[3] || "";
+    } else if (p.includes("单周")) {
+      parity = "单";
+    } else if (p.includes("双周")) {
+      parity = "双";
+    }
     const weekLabel = weeks + parity + "周";
     let weekMask = 0;
     for (const range of weeks.split(/[,，、]/)) {
-      const [start, end = start] = range.split(/[-~至]/).map(Number);
+      const nums = range.split(/[-~至]/).map((s) => Number(s.trim()));
+      const start = nums[0];
+      const end = nums.length > 1 ? nums[1] : start;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
       for (let w = Math.max(1, start); w <= end && w <= 30; w++) {
         if (parity === "单" && w % 2 === 0) continue;
         if (parity === "双" && w % 2 === 1) continue;
@@ -61,12 +73,13 @@ export function parseScheduleSlots(raw: string): ParsedSlot[] {
         endPeriod = Number(sm[2]);
       }
     }
-    if (startPeriod <= 0 || startPeriod > 12 || endPeriod < startPeriod) continue;
+    if (startPeriod <= 0 || startPeriod > 15 || endPeriod < startPeriod) continue;
+    endPeriod = Math.min(15, endPeriod);
 
     slots.push({
       day,
-      startPeriod: Math.max(1, Math.min(12, startPeriod)),
-      endPeriod: Math.max(1, Math.min(12, Math.max(startPeriod, endPeriod))),
+      startPeriod,
+      endPeriod,
       weekLabel,
       weekMask,
     });
@@ -79,11 +92,17 @@ export function slotsOverlap(a: ParsedSlot[], b: ParsedSlot[]): boolean {
     for (const sb of b) {
       if (sa.day !== sb.day) continue;
       if ((sa.weekMask & sb.weekMask) === 0) continue;
-      const periodOverlap = sa.startPeriod <= sb.endPeriod && sb.startPeriod <= sa.endPeriod;
-      if (periodOverlap) return true;
+      if (sa.startPeriod <= sb.endPeriod && sb.startPeriod <= sa.endPeriod) return true;
     }
   }
   return false;
+}
+
+export function parseCredits(raw?: string | number): number {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  if (!raw) return 0;
+  const n = Number.parseFloat(raw.trim());
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 export type WeekView = "全部" | "单周" | "双周";

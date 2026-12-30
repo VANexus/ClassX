@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1
+FROM rust:1-bookworm AS builder
+WORKDIR /src/engine
+COPY engine/Cargo.toml engine/Cargo.lock ./
+COPY engine/src ./src
+RUN cargo build --locked --release
+
+FROM debian:bookworm-slim
+RUN useradd --system --uid 10001 --create-home socl \
+ && mkdir -p /run/socl-engine \
+ && chown -R socl:socl /run/socl-engine
+COPY --from=builder /src/engine/target/release/socl-engine /usr/local/bin/socl-engine
+USER socl
+ENV ENGINE_SOCK=/run/socl-engine/socl-engine.sock \
+    ENGINE_MAX_INFLIGHT=32 \
+    HTTP_PROXY="" HTTPS_PROXY="" ALL_PROXY="" NO_PROXY="*"
+STOPSIGNAL SIGTERM
+CMD ["/usr/local/bin/socl-engine"]

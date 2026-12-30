@@ -13,12 +13,14 @@ import (
 // EnrolledCourse deliberately excludes the operation links from the result page.
 // Some rows (e.g. courses without a withdrawal link) have no teaching class ID.
 type EnrolledCourse struct {
-	ClassID     string `json:"classId"`
-	CourseCode  string `json:"courseCode"`
-	CourseName  string `json:"courseName"`
-	Teacher     string `json:"teacher"`
-	ScheduleRaw string `json:"scheduleRaw"`
-	Room        string `json:"room"`
+	ClassID     string  `json:"classId"`
+	CourseCode  string  `json:"courseCode"`
+	CourseName  string  `json:"courseName"`
+	Teacher     string  `json:"teacher"`
+	ScheduleRaw string  `json:"scheduleRaw"`
+	Room        string  `json:"room"`
+	Credits     string  `json:"credits,omitempty"`
+	CreditsNum  float64 `json:"creditsNum,omitempty"`
 }
 
 const resultsPath = "/xsxkjg/comeXkjglb"
@@ -113,7 +115,16 @@ func parseResults(body string) ([]EnrolledCourse, error) {
 			if get("课程名") == "" || get("课程号") == "" || columns["上课时间"] >= len(cells) {
 				return nil, errors.New("教务课程数据不完整，请稍后刷新")
 			}
-			course := EnrolledCourse{CourseCode: get("课程号"), CourseName: get("课程名"), Teacher: strings.TrimRight(get("上课教师"), ",，"), ScheduleRaw: get("上课时间"), Room: get("上课地点")}
+			creditsStr, creditsNum := catalogNumber(get("学分"))
+			course := EnrolledCourse{
+				CourseCode:  get("课程号"),
+				CourseName:  get("课程名"),
+				Teacher:     strings.TrimRight(get("上课教师"), ",，"),
+				ScheduleRaw: get("上课时间"),
+				Room:        get("上课地点"),
+				Credits:     creditsStr,
+				CreditsNum:  creditsNum,
+			}
 			for el := range row.Descendants() {
 				if el.Type != html.ElementNode {
 					continue

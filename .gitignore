@@ -24,6 +24,11 @@ engine/target/
 !.env.example
 .ocr-venv/
 
+# Unencrypted course reputation spreadsheets (encrypted in MongoDB only)
+docs/*口碑*.xlsx
+docs/*.xlsx
+*.soclrep.enc
+
 # OS / Editor
 .DS_Store
 Thumbs.db
@@ -31,3 +36,7 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+
+# Tool caches & formal verification scratch output
+_apalache-out/
+**/__pycache__/

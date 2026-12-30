@@ -8,10 +8,10 @@ pub struct CalibrateRequest {
 }
 
 fn default_samples() -> usize {
-    8
+    22
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CalibrationResult {
     pub server_offset_ms: f64,
     pub rtt_p50_us: u64,
@@ -25,6 +25,8 @@ pub struct ExecuteJobRequest {
     #[serde(default)]
     pub require_calibration: bool,
     pub job_id: String,
+    #[serde(default = "default_run_id")]
+    pub run_id: String,
     pub base_url: String,
     pub jsessionid: String,
     pub batch_id: String,
@@ -38,10 +40,16 @@ pub struct ExecuteJobRequest {
     #[serde(default = "default_max_concurrent_groups")]
     pub max_concurrent_groups: usize,
     #[serde(default)]
+    pub fallback_on_conflict: bool,
+    #[serde(default)]
     pub server_offset_ms: f64,
     #[serde(default)]
     pub rtt_p50_us: u64,
     pub groups: Vec<TargetGroup>,
+}
+
+fn default_run_id() -> String {
+    "default".into()
 }
 
 fn default_wave_interval_ms() -> u64 {
@@ -91,7 +99,7 @@ pub enum Outcome {
     TransportError,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExecutionEvent {
     ClockUnavailable {
@@ -150,11 +158,43 @@ pub enum ExecutionEvent {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequencedEvent {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub event: ExecutionEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarmRequest {
+    pub job_id: String,
+    pub base_url: String,
+    #[serde(default = "default_warm_count")]
+    pub count: usize,
+}
+
+fn default_warm_count() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobStatusResponse {
+    pub job_id: String,
+    pub run_id: String,
+    pub state: String, // "running" | "finished"
+    pub last_seq: u64,
+    pub finished_status: Option<String>,
+    pub acked: bool,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub ok: bool,
     pub engine: &'static str,
     pub version: &'static str,
+    pub active_jobs: usize,
+    pub uptime_ms: i64,
 }
 
 pub fn now_unix_ms() -> i64 {
