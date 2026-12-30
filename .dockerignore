@@ -9,7 +9,11 @@ specs/itf
 *.db
 *.db-shm
 *.db-wal
-recon
+recon/*
+!recon/courses-all.csv
+docs/*.xlsx
+docs/*口碑*.xlsx
+*.soclrep.enc
 .ocr-venv
 socl-control
 socl-engine
