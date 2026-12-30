@@ -4,23 +4,37 @@ import { updateTag } from "next/cache";
 import { z } from "zod";
 import { goServerFetch } from "@/lib/server/go-client";
 import type {
+  AdminJobSummary,
   AdminReputationEntry,
+  AdminUserDetail,
+  Attempt,
   GlobalSettings,
   ImportPreview,
   InviteCode,
+  JobEvent,
   ReputationAlias,
 } from "@/lib/types";
 
 const settingsSchema = z.object({
-  selectionTerm: z.string().trim().min(1),
-  roundNumber: z.number().int().min(2).max(5),
-  autoNext: z.boolean(),
-  fireMode: z.enum(["auto", "manual"]),
-  fireAt: z.number().int().min(0),
-  leadMs: z.number().int().min(-500).max(500),
-  waveIntervalMs: z.number().int().min(10).max(5000),
-  maxWaves: z.number().int().min(1).max(50),
-  maxConcurrentGroups: z.number().int().min(1).max(8),
+  selectionTerm: z.string().trim().min(1).optional(),
+  roundNumber: z.number().int().min(2).max(5).optional(),
+  autoNext: z.boolean().optional(),
+  fireMode: z.enum(["auto", "manual"]).optional(),
+  fireAt: z.number().int().min(0).optional(),
+  leadMs: z.number().int().min(-500).max(500).optional(),
+  waveIntervalMs: z.number().int().min(10).max(5000).optional(),
+  maxWaves: z.number().int().min(1).max(50).optional(),
+  maxConcurrentGroups: z.number().int().min(1).max(8).optional(),
+  inviteRequired: z.boolean().optional(),
+  resetInviteToEnv: z.boolean().optional(),
+  maxArmedJobsPerUser: z.number().int().min(1).max(50).optional(),
+  curriculumCooldownMin: z.number().int().min(1).max(120).optional(),
+  dispatchPaused: z.boolean().optional(),
+  maintenanceMode: z.boolean().optional(),
+  announcementText: z.string().max(500).optional(),
+  announcementLevel: z.enum(["info", "warning", "critical"]).optional(),
+  announcementExpiresAt: z.number().int().min(0).optional(),
+  reason: z.string().max(200).optional(),
 });
 
 const repPayloadSchema = z.object({
@@ -55,6 +69,8 @@ export async function updateGlobalSettingsAction(
       body: JSON.stringify(parsed.data),
     });
     updateTag("admin-settings");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
     updateTag("session");
     return { ok: true, settings };
   } catch (err) {
@@ -85,16 +101,21 @@ export async function importSampleCoursesAction(): Promise<{ ok?: boolean; count
 }
 
 export async function createInviteAction(input: {
+  code?: string;
+  count?: number;
   maxUses: number;
+  expiresInHours?: number;
   note: string;
-}): Promise<{ ok?: boolean; invite?: InviteCode; error?: string }> {
+}): Promise<{ ok?: boolean; invite?: InviteCode; invites?: InviteCode[]; error?: string }> {
   try {
-    const res = await goServerFetch<{ invite: InviteCode }>("/api/admin/invites", {
+    const res = await goServerFetch<{ invite: InviteCode; invites?: InviteCode[] }>("/api/admin/invites", {
       method: "POST",
       body: JSON.stringify(input),
     });
     updateTag("admin-invites");
-    return { ok: true, invite: res.invite };
+    updateTag("admin-overview");
+    updateTag("admin-audit");
+    return { ok: true, invite: res.invite, invites: res.invites ?? [res.invite] };
   } catch (err) {
     return { error: err instanceof Error ? err.message : "创建邀请码失败" };
   }
@@ -104,6 +125,8 @@ export async function deleteInviteAction(code: string): Promise<{ ok?: boolean; 
   try {
     await goServerFetch(`/api/admin/invites/${encodeURIComponent(code)}`, { method: "DELETE" });
     updateTag("admin-invites");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
     return { ok: true };
   } catch (err) {
     return { error: err instanceof Error ? err.message : "删除邀请码失败" };
@@ -113,15 +136,182 @@ export async function deleteInviteAction(code: string): Promise<{ ok?: boolean; 
 export async function userAction(
   userId: string,
   action: "kick" | "unban",
+  reason?: string,
 ): Promise<{ ok?: boolean; error?: string }> {
   try {
     await goServerFetch(`/api/admin/users/${encodeURIComponent(userId)}/${action}`, {
       method: "POST",
+      body: JSON.stringify({ reason: reason ?? "" }),
     });
     updateTag("admin-users");
+    updateTag("admin-overview");
+    updateTag("admin-jobs");
+    updateTag("admin-audit");
     return { ok: true };
   } catch (err) {
     return { error: err instanceof Error ? err.message : "用户操作失败" };
+  }
+}
+
+export async function setUserRoleAction(
+  userId: string,
+  role: "admin" | "user",
+  reason: string,
+): Promise<{ ok?: boolean; role?: string; error?: string }> {
+  try {
+    const res = await goServerFetch<{ ok: boolean; role: string }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/role`,
+      { method: "POST", body: JSON.stringify({ role, reason }) },
+    );
+    updateTag("admin-users");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
+    return { ok: true, role: res.role };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "变更角色失败" };
+  }
+}
+
+export async function getUserDetailAction(
+  userId: string,
+): Promise<{ ok?: boolean; detail?: AdminUserDetail; error?: string }> {
+  try {
+    const detail = await goServerFetch<AdminUserDetail>(
+      `/api/admin/users/${encodeURIComponent(userId)}/detail`,
+    );
+    return { ok: true, detail };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "读取用户详情失败" };
+  }
+}
+
+export async function cancelUserJobsAction(
+  userId: string,
+  reason: string,
+): Promise<{ ok?: boolean; cancelled?: number; error?: string }> {
+  try {
+    const res = await goServerFetch<{ cancelled: number }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/cancel-jobs`,
+      { method: "POST", body: JSON.stringify({ reason }) },
+    );
+    updateTag("admin-users");
+    updateTag("admin-jobs");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
+    return { ok: true, cancelled: res.cancelled };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "强停用户任务失败" };
+  }
+}
+
+export async function clearUserCooldownAction(
+  userId: string,
+): Promise<{ ok?: boolean; error?: string }> {
+  try {
+    await goServerFetch(`/api/admin/users/${encodeURIComponent(userId)}/clear-cooldown`, {
+      method: "POST",
+    });
+    updateTag("admin-audit");
+    return { ok: true };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "解除冷却失败" };
+  }
+}
+
+export async function getAdminJobDetailAction(
+  jobId: string,
+): Promise<{
+  ok?: boolean;
+  job?: AdminJobSummary;
+  attempts?: Attempt[];
+  events?: JobEvent[];
+  error?: string;
+}> {
+  try {
+    const res = await goServerFetch<{
+      job: AdminJobSummary;
+      attempts: Attempt[];
+      events: JobEvent[];
+    }>(`/api/admin/jobs/${encodeURIComponent(jobId)}`);
+    return { ok: true, job: res.job, attempts: res.attempts ?? [], events: res.events ?? [] };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "读取任务详情失败" };
+  }
+}
+
+export async function forceCancelJobAction(
+  jobId: string,
+  reason: string,
+): Promise<{ ok?: boolean; error?: string }> {
+  try {
+    await goServerFetch(`/api/admin/jobs/${encodeURIComponent(jobId)}/force-cancel`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+    updateTag("admin-jobs");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
+    updateTag("jobs");
+    return { ok: true };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "强停任务失败" };
+  }
+}
+
+export async function disarmAllJobsAction(
+  reason: string,
+): Promise<{ ok?: boolean; disarmed?: number; cancelledPreflight?: number; error?: string }> {
+  try {
+    const res = await goServerFetch<{ disarmed: number; cancelledPreflight: number }>(
+      "/api/admin/jobs/disarm-all",
+      { method: "POST", body: JSON.stringify({ reason }) },
+    );
+    updateTag("admin-jobs");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
+    updateTag("jobs");
+    return { ok: true, disarmed: res.disarmed, cancelledPreflight: res.cancelledPreflight };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "批量撤防失败" };
+  }
+}
+
+export async function invalidateCurriculumTemplateAction(
+  templateId: string,
+  reason: string,
+): Promise<{ ok?: boolean; unboundUsers?: number; error?: string }> {
+  try {
+    const res = await goServerFetch<{ unboundUsers: number }>(
+      `/api/admin/curriculum/templates/${encodeURIComponent(templateId)}?reason=${encodeURIComponent(reason)}`,
+      { method: "DELETE" },
+    );
+    updateTag("admin-curriculum");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
+    return { ok: true, unboundUsers: res.unboundUsers };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "失效模板失败" };
+  }
+}
+
+export async function batchMutateReputationAction(input: {
+  ids: string[];
+  action: "hide" | "restore" | "soft_delete" | "set_tier";
+  tier?: "red" | "neutral" | "black";
+  reason: string;
+}): Promise<{ ok?: boolean; updated?: number; error?: string }> {
+  try {
+    const res = await goServerFetch<{ updated: number }>("/api/admin/reputation/batch", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    updateTag("reputation");
+    updateTag("courses");
+    updateTag("admin-overview");
+    updateTag("admin-audit");
+    return { ok: true, updated: res.updated };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "批量操作失败" };
   }
 }
 

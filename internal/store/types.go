@@ -61,8 +61,62 @@ type User struct {
 
 type AdminUserSummary struct {
 	User
-	JwxtStatus string `json:"jwxtStatus"`
-	ArmedJobs  int    `json:"armedJobs"`
+	JwxtStatus       string `json:"jwxtStatus"`
+	ArmedJobs        int    `json:"armedJobs"`
+	TotalJobs        int    `json:"totalJobs"`
+	SucceededJobs    int    `json:"succeededJobs"`
+	LastVerifiedAt   int64  `json:"lastVerifiedAt"`
+	IsBootstrapAdmin bool   `json:"isBootstrapAdmin"`
+}
+
+type AdminJobSummary struct {
+	Job
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+}
+
+type AdminJobFilter struct {
+	Status          string
+	Mode            string
+	Username        string
+	IncludeArchived bool
+	Limit           int
+	Offset          int
+}
+
+type AdminOverviewStats struct {
+	TotalUsers      int            `json:"totalUsers"`
+	ActiveUsers     int            `json:"activeUsers"`
+	DisabledUsers   int            `json:"disabledUsers"`
+	AdminUsers      int            `json:"adminUsers"`
+	ConnectedJwxt   int            `json:"connectedJwxt"`
+	CatalogCourses  int            `json:"catalogCourses"`
+	TotalInvites    int            `json:"totalInvites"`
+	ActiveInvites   int            `json:"activeInvites"`
+	TotalJobs       int            `json:"totalJobs"`
+	JobsByStatus    map[string]int `json:"jobsByStatus"`
+	TotalAuditLogs  int            `json:"totalAuditLogs"`
+}
+
+type AdminAuditLog struct {
+	ID          int64  `json:"id"`
+	ActorID     string `json:"actorId"`
+	ActorName   string `json:"actorName"`
+	Module      string `json:"module"`
+	Action      string `json:"action"`
+	TargetID    string `json:"targetId"`
+	TargetLabel string `json:"targetLabel"`
+	Reason      string `json:"reason"`
+	Summary     string `json:"summary"`
+	CreatedAt   int64  `json:"createdAt"`
+}
+
+type AdminAuditFilter struct {
+	Module string
+	Actor  string
+	Query  string
+	Limit  int
+	Offset int
 }
 
 type InviteCode struct {
@@ -108,19 +162,28 @@ type Course struct {
 }
 
 type GlobalSettings struct {
-	SelectionTerm       string `json:"selectionTerm"`
-	RoundNumber         int    `json:"roundNumber"`
-	AutoNext            bool   `json:"autoNext"`
-	FireMode            string `json:"fireMode"` // "auto" | "manual"
-	RoundCheckedAt      int64  `json:"roundCheckedAt"`
-	RoundSyncError      string `json:"roundSyncError,omitempty"`
-	FireAt              int64  `json:"fireAt"`
-	LeadMs              int64  `json:"leadMs"`
-	WaveIntervalMs      uint64 `json:"waveIntervalMs"`
-	MaxWaves            int    `json:"maxWaves"`
-	MaxConcurrentGroups int    `json:"maxConcurrentGroups"`
-	CatalogSyncedAt     int64  `json:"catalogSyncedAt"`
-	Version             int64  `json:"version"`
+	SelectionTerm           string `json:"selectionTerm"`
+	RoundNumber             int    `json:"roundNumber"`
+	AutoNext                bool   `json:"autoNext"`
+	FireMode                string `json:"fireMode"` // "auto" | "manual"
+	RoundCheckedAt          int64  `json:"roundCheckedAt"`
+	RoundSyncError          string `json:"roundSyncError,omitempty"`
+	FireAt                  int64  `json:"fireAt"`
+	LeadMs                  int64  `json:"leadMs"`
+	WaveIntervalMs          uint64 `json:"waveIntervalMs"`
+	MaxWaves                int    `json:"maxWaves"`
+	MaxConcurrentGroups     int    `json:"maxConcurrentGroups"`
+	CatalogSyncedAt         int64  `json:"catalogSyncedAt"`
+	InviteRequired          *bool  `json:"inviteRequired,omitempty"`
+	EffectiveInviteRequired bool   `json:"effectiveInviteRequired"`
+	MaxArmedJobsPerUser     int    `json:"maxArmedJobsPerUser"`
+	CurriculumCooldownMin   int    `json:"curriculumCooldownMin"`
+	DispatchPaused          bool   `json:"dispatchPaused"`
+	MaintenanceMode         bool   `json:"maintenanceMode"`
+	AnnouncementText        string `json:"announcementText"`
+	AnnouncementLevel       string `json:"announcementLevel"`
+	AnnouncementExpiresAt   int64  `json:"announcementExpiresAt"`
+	Version                 int64  `json:"version"`
 }
 
 type Job struct {

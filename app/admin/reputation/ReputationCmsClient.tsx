@@ -20,21 +20,25 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState, useTransition } from "react";
 import {
   applyReputationImportAction,
+  batchMutateReputationAction,
   createReputationAction,
   deleteReputationAction,
   previewReputationImportAction,
   restoreReputationBackupAction,
   updateReputationAction,
 } from "@/app/actions/admin";
+import { ConfirmReasonDialog } from "@/components/ConfirmReasonDialog";
 import { apiUrl } from "@/lib/api";
 import type {
   AdminReputationEntry,
   ImportPreview,
   ReputationAuditLog,
+  ReputationGapReport,
   ReputationPayload,
   ReputationStats,
 } from "@/lib/types";
@@ -76,6 +80,7 @@ export function ReputationCmsClient({
   initialCampuses,
   initialStats,
   initialLogs,
+  initialGaps,
   initialDegraded,
   initialQuery,
 }: {
@@ -87,6 +92,7 @@ export function ReputationCmsClient({
   initialCampuses: string[];
   initialStats: ReputationStats;
   initialLogs: ReputationAuditLog[];
+  initialGaps: ReputationGapReport | null;
   initialDegraded: boolean;
   initialQuery: {
     q: string;
@@ -118,6 +124,56 @@ export function ReputationCmsClient({
   const [err, setErr] = useState("");
   const [pending, startTransition] = useTransition();
   const [sorting, setSorting] = useState<{ id: string; desc: boolean }[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchCtx, setBatchCtx] = useState<{
+    action: "hide" | "restore" | "soft_delete" | "set_tier";
+    tier?: "red" | "neutral" | "black";
+    label: string;
+  } | null>(null);
+
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  function toggleSelectAll() {
+    if (selectedIds.length === initialItems.length) setSelectedIds([]);
+    else setSelectedIds(initialItems.map((it) => it.entryId));
+  }
+
+  function executeBatch(reason: string) {
+    if (!batchCtx || selectedIds.length === 0) return;
+    setMsg("");
+    setErr("");
+    startTransition(async () => {
+      const res = await batchMutateReputationAction({
+        ids: selectedIds,
+        action: batchCtx.action,
+        tier: batchCtx.tier,
+        reason,
+      });
+      if (res.error) setErr(res.error);
+      else {
+        setMsg(`批量操作完成，共更新 ${res.updated ?? 0} 条加密记录。`);
+        setSelectedIds([]);
+        router.refresh();
+      }
+      setBatchCtx(null);
+    });
+  }
+
+  function openCreatePrefilled(courseName: string, teacherName: string, campusName?: string, category?: string) {
+    setEditing(null);
+    setForm({
+      ...emptyPayload,
+      courseName,
+      teacherName,
+      campus: campusName || "佛山",
+      board: category || "",
+    });
+    setFormStatus("active");
+    setScoreText("");
+    setCreating(true);
+  }
 
   const totalPages = Math.max(1, Math.ceil(initialTotal / initialPageSize));
 
@@ -357,9 +413,12 @@ export function ReputationCmsClient({
         <Tabs.List
           className="segmented"
           aria-label="口碑 CMS 分区"
-          style={{ marginBottom: 16, maxWidth: 520 }}
+          style={{ marginBottom: 16, maxWidth: 680 }}
         >
           <Tabs.Trigger value="entries" className="btn small quiet">口碑库管理</Tabs.Trigger>
+          <Tabs.Trigger value="gaps" className="btn small quiet">
+            缺口诊断{initialGaps ? ` (${initialGaps.unmatchedCount})` : ""}
+          </Tabs.Trigger>
           <Tabs.Trigger value="import" className="btn small quiet">Excel 增量导入</Tabs.Trigger>
           <Tabs.Trigger value="backup" className="btn small quiet">密文灾备</Tabs.Trigger>
           <Tabs.Trigger value="audit" className="btn small quiet">审计日志</Tabs.Trigger>
@@ -421,11 +480,43 @@ export function ReputationCmsClient({
               </button>
             </form>
 
+            {selectedIds.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  alignItems: "center",
+                  padding: "10px 14px",
+                  borderRadius: 12,
+                  background: "var(--accent-soft)",
+                  fontSize: 13,
+                }}
+              >
+                <strong>已选 {selectedIds.length} 条</strong>
+                <button type="button" className="btn small" disabled={pending} onClick={() => setBatchCtx({ action: "hide", label: "批量隐藏" })}>批量隐藏</button>
+                <button type="button" className="btn small" disabled={pending} onClick={() => setBatchCtx({ action: "restore", label: "批量恢复" })}>批量恢复</button>
+                <button type="button" className="btn small" disabled={pending} onClick={() => setBatchCtx({ action: "set_tier", tier: "red", label: "批量改红榜" })}>改红榜</button>
+                <button type="button" className="btn small" disabled={pending} onClick={() => setBatchCtx({ action: "set_tier", tier: "neutral", label: "批量改中性" })}>改中性</button>
+                <button type="button" className="btn small" disabled={pending} onClick={() => setBatchCtx({ action: "set_tier", tier: "black", label: "批量改黑榜" })}>改黑榜</button>
+                <button type="button" className="btn small danger" disabled={pending} onClick={() => setBatchCtx({ action: "soft_delete", label: "批量软删" })}>批量软删</button>
+                <button type="button" className="btn small quiet" onClick={() => setSelectedIds([])}>清空选择</button>
+              </div>
+            )}
+
             <div style={{ overflowX: "auto" }}>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13.5 }}>
                 <thead>
                   {table.getHeaderGroups().map((hg) => (
                     <tr key={hg.id}>
+                      <th style={{ width: 32, padding: 8 }}>
+                        <input
+                          type="checkbox"
+                          aria-label="全选当前页"
+                          checked={initialItems.length > 0 && selectedIds.length === initialItems.length}
+                          onChange={toggleSelectAll}
+                        />
+                      </th>
                       {hg.headers.map((header) => (
                         <th
                           key={header.id}
@@ -445,6 +536,14 @@ export function ReputationCmsClient({
                     const it = row.original;
                     return (
                       <tr key={it.entryId} style={{ borderTop: "1px solid var(--border-subtle)" }}>
+                        <td style={{ padding: 8 }}>
+                          <input
+                            type="checkbox"
+                            aria-label={`选择 ${it.payload.courseName}`}
+                            checked={selectedIds.includes(it.entryId)}
+                            onChange={() => toggleSelect(it.entryId)}
+                          />
+                        </td>
                         {row.getVisibleCells().map((cell) => (
                           <td key={cell.id} style={{ padding: 8 }}>
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -552,6 +651,79 @@ export function ReputationCmsClient({
           </section>
         </Tabs.Content>
 
+        <Tabs.Content value="gaps">
+          <section className="glass-panel" style={{ padding: 20, display: "grid", gap: 14 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, fontSize: 13 }}>
+              <span className="chip">目录教学班：{initialGaps?.totalCourses ?? 0}</span>
+              <span className="chip">综合覆盖率：{initialGaps?.coveragePct ?? 0}%</span>
+              <span className="chip">精确匹配：{initialGaps?.matchedExact ?? 0}</span>
+              <span className="chip">仅教师匹配：{initialGaps?.matchedTeacher ?? 0}</span>
+              <span className="chip">仅课程匹配：{initialGaps?.matchedCourse ?? 0}</span>
+              <span className="chip">未匹配：{initialGaps?.unmatchedCount ?? 0}</span>
+              <span className="chip">低样本：{initialGaps?.lowSampleCount ?? 0}</span>
+            </div>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                <thead>
+                  <tr>
+                    <th style={{ textAlign: "left", padding: 8 }}>类型</th>
+                    <th style={{ textAlign: "left", padding: 8 }}>课程</th>
+                    <th style={{ textAlign: "left", padding: 8 }}>教师</th>
+                    <th style={{ textAlign: "left", padding: 8 }}>校区</th>
+                    <th style={{ textAlign: "left", padding: 8 }}>教学班数</th>
+                    <th style={{ textAlign: "right", padding: 8 }}>快捷修复</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(initialGaps?.gaps ?? []).map((g, idx) => (
+                    <tr key={`${g.courseName}-${g.teacher}-${idx}`} style={{ borderTop: "1px solid var(--border-subtle)" }}>
+                      <td style={{ padding: 8 }}>
+                        <code>{g.gapType === "unmatched" ? "未匹配" : "低样本"}</code>
+                      </td>
+                      <td style={{ padding: 8 }}><strong>{g.courseName}</strong></td>
+                      <td style={{ padding: 8 }}>{g.teacher || "—"}</td>
+                      <td style={{ padding: 8 }} className="muted">{g.campus || "—"}</td>
+                      <td style={{ padding: 8 }}>{g.classCount}</td>
+                      <td style={{ padding: 8, textAlign: "right", whiteSpace: "nowrap" }}>
+                        <div style={{ display: "inline-flex", gap: 6 }}>
+                          {g.teacher && (
+                            <Link
+                              className="btn small quiet"
+                              href={`/admin/aliases?kind=teacher&raw=${encodeURIComponent(g.teacher)}`}
+                            >
+                              建教师别名
+                            </Link>
+                          )}
+                          <Link
+                            className="btn small quiet"
+                            href={`/admin/aliases?kind=course&raw=${encodeURIComponent(g.courseName)}`}
+                          >
+                            建课程别名
+                          </Link>
+                          <button
+                            type="button"
+                            className="btn small primary"
+                            onClick={() => openCreatePrefilled(g.courseName, g.teacher, g.campus, g.category)}
+                          >
+                            预填新建
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {(!initialGaps || initialGaps.gaps.length === 0) && (
+                    <tr>
+                      <td colSpan={6} className="muted" style={{ padding: 18, textAlign: "center" }}>
+                        当前目录没有检测到未匹配或低样本缺口。
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </Tabs.Content>
+
         <Tabs.Content value="backup">
           <section className="glass-panel" style={{ padding: 22, display: "grid", gap: 16 }}>
             <div>
@@ -601,6 +773,16 @@ export function ReputationCmsClient({
           </section>
         </Tabs.Content>
       </Tabs.Root>
+
+      <ConfirmReasonDialog
+        open={batchCtx !== null}
+        onOpenChange={(open) => !open && setBatchCtx(null)}
+        title={batchCtx?.label ?? "批量操作"}
+        description={`将对选中的 ${selectedIds.length} 条加密口碑记录执行「${batchCtx?.label ?? ""}」，操作记入全站审计日志（零明文）。`}
+        danger={batchCtx?.action === "soft_delete"}
+        pending={pending}
+        onConfirm={executeBatch}
+      />
 
       <Dialog.Root
         open={creating || Boolean(editing)}

@@ -267,3 +267,41 @@ func TestReputationCurriculumITFConformance(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminOpsITFConformance(t *testing.T) {
+	docs := loadITF(t, "admin_ops")
+	for ti, doc := range docs {
+		var prevAudit int64
+		for si, st := range doc.States {
+			if itfStr(st["role0"]) != "admin" || itfBool(st["dis0"]) {
+				t.Fatalf("trace %d state %d: bootstrap admin u0 harmed", ti, si)
+			}
+			activeAdmins := 0
+			for _, pair := range [][2]string{{"role0", "dis0"}, {"role1", "dis1"}, {"role2", "dis2"}} {
+				if itfStr(st[pair[0]]) == "admin" && !itfBool(st[pair[1]]) {
+					activeAdmins++
+				}
+			}
+			if activeAdmins < 1 {
+				t.Fatalf("trace %d state %d: active admin count dropped below 1", ti, si)
+			}
+			audit := itfInt(st["auditCount"])
+			if audit < prevAudit {
+				t.Fatalf("trace %d state %d: auditCount decreased from %d to %d", ti, si, prevAudit, audit)
+			}
+			prevAudit = audit
+			for _, flag := range []string{
+				"bootstrapHarmViolation",
+				"lastAdminViolation",
+				"selfHarmViolation",
+				"pausedClaimViolation",
+				"maintenanceWriteViolation",
+				"auditSkipViolation",
+			} {
+				if itfBool(st[flag]) {
+					t.Fatalf("trace %d state %d: violation flag %s triggered", ti, si, flag)
+				}
+			}
+		}
+	}
+}

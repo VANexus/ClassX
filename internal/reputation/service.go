@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"socl-x/internal/store"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -983,4 +984,141 @@ func (s *Service) AdminListAudit(ctx context.Context, limit int) ([]AuditView, e
 		})
 	}
 	return out, nil
+}
+
+// AdminBatchMutate performs batch status or tier updates under writeMu without leaving plaintext in audits.
+func (s *Service) AdminBatchMutate(ctx context.Context, ids []string, action, tierOverride string, actor Actor) (int, error) {
+	if len(ids) == 0 {
+		return 0, errors.New("请至少选择一条口碑记录")
+	}
+	if len(ids) > 200 {
+		return 0, errors.New("单次批量操作最多 200 条")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	snap := s.snap.Load()
+	now := time.Now().UnixMilli()
+	updated := 0
+	for _, id := range ids {
+		cur, ok := snap.byID[id]
+		if !ok {
+			continue
+		}
+		newStatus := cur.doc.Status
+		newPayload := cur.payload
+		switch action {
+		case "hide":
+			newStatus = StatusHidden
+		case "restore":
+			newStatus = StatusActive
+		case "soft_delete":
+			newStatus = StatusDeleted
+		case "set_tier":
+			switch tierOverride {
+			case TierRed:
+				v := 4.5
+				newPayload.Score = &v
+			case TierNeutral:
+				v := 3.2
+				newPayload.Score = &v
+			case TierBlack:
+				v := 1.8
+				newPayload.Score = &v
+			default:
+				return updated, errors.New("无效的档位")
+			}
+		default:
+			return 0, errors.New("不支持的批量操作")
+		}
+		doc, err := s.sealEntryDoc(cur.doc.EntryID, newStatus, true, cur.doc.Version+1, cur.doc.CreatedAt, now, actor.Name, newPayload, snap)
+		if err != nil {
+			return updated, err
+		}
+		if err := s.store.UpsertEncryptedEntry(ctx, doc); err != nil {
+			return updated, err
+		}
+		updated++
+	}
+	s.writeAudit(ctx, "", "batch_"+action, actor, fmt.Sprintf("批量操作[%s]：%d 条记录", action, updated), now)
+	if err := s.Reload(ctx); err != nil {
+		return updated, err
+	}
+	return updated, nil
+}
+
+// AdminCatalogGapReport compares the live course catalog against the encrypted reputation index.
+func (s *Service) AdminCatalogGapReport(courses []store.Course) GapReport {
+	report := GapReport{
+		TotalCourses: len(courses),
+		Gaps:         []GapItem{},
+	}
+	seen := make(map[string]*GapItem)
+	for _, c := range courses {
+		badge := s.MatchCourse(c.CourseName, c.Teacher)
+		switch badge.MatchLevel {
+		case MatchExact:
+			report.MatchedExact++
+		case MatchTeacherOnly:
+			report.MatchedTeacher++
+		case MatchCourseOnly:
+			report.MatchedCourse++
+		default:
+			report.UnmatchedCount++
+		}
+		key := c.CourseName + "\x00" + c.Teacher
+		if badge.MatchLevel == MatchNone || badge.MatchLevel == "" {
+			if item, ok := seen[key]; ok {
+				item.ClassCount++
+			} else {
+				seen[key] = &GapItem{
+					CourseName: c.CourseName,
+					Teacher:    c.Teacher,
+					Campus:     c.Campus,
+					Category:   c.Category,
+					ClassCount: 1,
+					GapType:    "unmatched",
+					MatchLevel: MatchNone,
+				}
+			}
+		} else if badge.LowSample {
+			report.LowSampleCount++
+			if item, ok := seen[key]; ok {
+				item.ClassCount++
+			} else {
+				seen[key] = &GapItem{
+					CourseName:      c.CourseName,
+					Teacher:         c.Teacher,
+					Campus:          c.Campus,
+					Category:        c.Category,
+					ClassCount:      1,
+					GapType:         "low_sample",
+					MatchLevel:      badge.MatchLevel,
+					ExistingEntryID: badge.EntryID,
+					Score:           badge.Score,
+					SampleCount:     badge.SampleCount,
+				}
+			}
+		}
+	}
+	matched := report.MatchedExact + report.MatchedTeacher + report.MatchedCourse
+	if report.TotalCourses > 0 {
+		report.CoveragePct = math.Round(float64(matched)*1000/float64(report.TotalCourses)) / 10
+	}
+	for _, item := range seen {
+		report.Gaps = append(report.Gaps, *item)
+	}
+	sort.Slice(report.Gaps, func(i, j int) bool {
+		if report.Gaps[i].GapType != report.Gaps[j].GapType {
+			return report.Gaps[i].GapType == "unmatched"
+		}
+		if report.Gaps[i].ClassCount != report.Gaps[j].ClassCount {
+			return report.Gaps[i].ClassCount > report.Gaps[j].ClassCount
+		}
+		return report.Gaps[i].CourseName < report.Gaps[j].CourseName
+	})
+	if len(report.Gaps) > 300 {
+		report.Gaps = report.Gaps[:300]
+	}
+	return report
 }

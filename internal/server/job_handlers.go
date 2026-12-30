@@ -160,6 +160,14 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		maxGroups = gs.MaxConcurrentGroups
 	}
 
+	if body.ArmNow && u.Role != "admin" {
+		if gs, e := s.store.GetGlobalSettings(r.Context()); e == nil && gs != nil && gs.MaxArmedJobsPerUser > 0 {
+			if cnt, e := s.store.CountActiveArmedJobsByUser(r.Context(), u.ID); e == nil && cnt >= gs.MaxArmedJobsPerUser {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "已达到单用户最大武装任务上限"})
+				return
+			}
+		}
+	}
 	status := store.JobDraft
 	if body.ArmNow {
 		status = store.JobArmed
@@ -284,6 +292,14 @@ func (s *Server) handleGetJobArchive(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleArmJob(w http.ResponseWriter, r *http.Request) {
 	u, _ := auth.UserFromContext(r.Context())
+	if u.Role != "admin" {
+		if gs, e := s.store.GetGlobalSettings(r.Context()); e == nil && gs != nil && gs.MaxArmedJobsPerUser > 0 {
+			if cnt, e := s.store.CountActiveArmedJobsByUser(r.Context(), u.ID); e == nil && cnt >= gs.MaxArmedJobsPerUser {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "已达到单用户最大武装任务上限"})
+				return
+			}
+		}
+	}
 	job, err := s.store.GetJob(r.Context(), u.ID, r.PathValue("id"))
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "任务不存在"})

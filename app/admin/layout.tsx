@@ -1,25 +1,10 @@
-import {
-  KeyRound,
-  ShieldAlert,
-  SlidersHorizontal,
-  Tags,
-  Ticket,
-  Users,
-} from "lucide-react";
-import Link from "next/link";
+import { KeyRound } from "lucide-react";
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { NavShell } from "@/components/NavShell";
 import { getSessionBundle } from "@/lib/server/data";
+import { AdminSubnav } from "./AdminSubnav";
 import styles from "./admin.module.css";
-
-const adminNav = [
-  { href: "/admin/schedule", label: "全局设置", icon: SlidersHorizontal },
-  { href: "/admin/reputation", label: "口碑 CMS", icon: ShieldAlert },
-  { href: "/admin/aliases", label: "别名映射", icon: Tags },
-  { href: "/admin/invites", label: "邀请码", icon: Ticket },
-  { href: "/admin/users", label: "用户管理", icon: Users },
-];
 
 async function AdminGuard({ children }: { children: React.ReactNode }) {
   const session = await getSessionBundle();
@@ -36,7 +21,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         <div className="page-heading">
           <div>
             <h1>管理中心</h1>
-            <p>维护选课轮次、密文红黑榜 CMS、别名映射、邀请码与用户权限。</p>
+            <p>全站总览、轮次与风控开关、跨用户任务监控、培养方案缓存、密文红黑榜 CMS 与统一审计。</p>
           </div>
           <span
             style={{
@@ -55,25 +40,9 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           </span>
         </div>
 
-        <nav
-          aria-label="管理子菜单"
-          className="glass-panel"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 6,
-            padding: 8,
-            borderRadius: 16,
-            marginBottom: 20,
-          }}
-        >
-          {adminNav.map(({ href, label, icon: Icon }) => (
-            <Link key={href} href={href} className="btn small quiet">
-              <Icon size={15} />
-              {label}
-            </Link>
-          ))}
-        </nav>
+        <Suspense fallback={<div className="glass-panel" style={{ height: 48, marginBottom: 20, borderRadius: 16 }} />}>
+          <AdminSubnav />
+        </Suspense>
 
         <Suspense
           fallback={

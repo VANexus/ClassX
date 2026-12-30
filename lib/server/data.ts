@@ -3,6 +3,10 @@ import { cacheLife, cacheTag } from "next/cache";
 import { GoAPIError, goServerFetch } from "./go-client";
 import type {
   AcademicPrefs,
+  AdminAuditLog,
+  AdminCurriculumOverview,
+  AdminJobSummary,
+  AdminOverview,
   AdminReputationEntry,
   AdminUser,
   Course,
@@ -16,6 +20,7 @@ import type {
   ReputationAlias,
   ReputationAuditLog,
   ReputationDetail,
+  ReputationGapReport,
   ReputationStats,
   User,
 } from "@/lib/types";
@@ -256,4 +261,70 @@ export async function getAdminReputationAudit(limit = 60): Promise<ReputationAud
     `/api/admin/reputation/audit?limit=${limit}`,
   );
   return data.logs ?? [];
+}
+
+export async function getAdminOverview(): Promise<AdminOverview> {
+  "use cache: private";
+  cacheTag("admin-overview", "admin-settings", "admin-users", "admin-jobs", "admin-audit");
+  cacheLife({ stale: 10, revalidate: 10, expire: 30 });
+
+  return goServerFetch<AdminOverview>("/api/admin/overview");
+}
+
+export async function getAdminJobs(params: {
+  status?: string;
+  mode?: string;
+  q?: string;
+  includeArchived?: boolean;
+  limit?: number;
+  offset?: number;
+}): Promise<{ jobs: AdminJobSummary[]; total: number }> {
+  "use cache: private";
+  cacheTag("admin-jobs");
+  cacheLife({ stale: 10, revalidate: 10, expire: 30 });
+
+  const sp = new URLSearchParams();
+  if (params.status) sp.set("status", params.status);
+  if (params.mode) sp.set("mode", params.mode);
+  if (params.q) sp.set("q", params.q);
+  if (params.includeArchived) sp.set("includeArchived", "true");
+  sp.set("limit", String(params.limit ?? 50));
+  sp.set("offset", String(params.offset ?? 0));
+  return goServerFetch<{ jobs: AdminJobSummary[]; total: number }>(`/api/admin/jobs?${sp.toString()}`);
+}
+
+export async function getAdminCurriculum(): Promise<AdminCurriculumOverview> {
+  "use cache: private";
+  cacheTag("admin-curriculum");
+  cacheLife({ stale: 15, revalidate: 15, expire: 60 });
+
+  return goServerFetch<AdminCurriculumOverview>("/api/admin/curriculum");
+}
+
+export async function getAdminReputationGaps(): Promise<ReputationGapReport> {
+  "use cache: private";
+  cacheTag("reputation", "courses");
+  cacheLife({ stale: 30, revalidate: 30, expire: 120 });
+
+  return goServerFetch<ReputationGapReport>("/api/admin/reputation/gaps");
+}
+
+export async function getAdminAudit(params: {
+  module?: string;
+  actor?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ logs: AdminAuditLog[]; total: number }> {
+  "use cache: private";
+  cacheTag("admin-audit");
+  cacheLife({ stale: 10, revalidate: 10, expire: 30 });
+
+  const sp = new URLSearchParams();
+  if (params.module) sp.set("module", params.module);
+  if (params.actor) sp.set("actor", params.actor);
+  if (params.q) sp.set("q", params.q);
+  sp.set("limit", String(params.limit ?? 50));
+  sp.set("offset", String(params.offset ?? 0));
+  return goServerFetch<{ logs: AdminAuditLog[]; total: number }>(`/api/admin/audit?${sp.toString()}`);
 }

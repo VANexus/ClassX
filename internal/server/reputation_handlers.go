@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -100,6 +101,8 @@ func (s *Server) handleAdminCreateReputation(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "reputation", "create_entry", view.EntryID, "密文条目", "", "新建加密口碑记录")
 	writeJSON(w, http.StatusCreated, map[string]any{"item": view})
 }
 
@@ -121,6 +124,8 @@ func (s *Server) handleAdminUpdateReputation(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "reputation", "update_entry", view.EntryID, "密文条目", "", fmt.Sprintf("status=%s, version=%d", view.Status, view.Version))
 	writeJSON(w, http.StatusOK, map[string]any{"item": view})
 }
 
@@ -133,6 +138,8 @@ func (s *Server) handleAdminDeleteReputation(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "reputation", "delete_entry", r.PathValue("id"), "密文条目", "", "软删除口碑记录")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -189,6 +196,8 @@ func (s *Server) handleAdminApplyReputationImport(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "reputation", "import_apply", "", "Excel导入", "", fmt.Sprintf("added=%d updated=%d skipped=%d unchanged=%d", res.Added, res.Updated, res.Skipped, res.Unchanged))
 	writeJSON(w, http.StatusOK, map[string]any{"result": res})
 }
 
@@ -202,6 +211,8 @@ func (s *Server) handleAdminExportReputationBackup(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "导出密文灾备失败"})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "reputation", "export_backup", "", "密文备份", "", fmt.Sprintf("bytes=%d", len(raw)))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="socl-reputation-backup.soclrep.enc"`)
 	w.Header().Set("Cache-Control", "no-store")
@@ -224,6 +235,8 @@ func (s *Server) handleAdminRestoreReputationBackup(w http.ResponseWriter, r *ht
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "reputation", "restore_backup", "", "密文恢复", "", fmt.Sprintf("added=%d updated=%d", res.Added, res.Updated))
 	writeJSON(w, http.StatusOK, map[string]any{"result": res})
 }
 
@@ -249,6 +262,8 @@ func (s *Server) handleAdminUpsertReputationAlias(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "aliases", "upsert_alias", "", ap.Kind, "", "更新别名映射")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "aliases": s.rep.AdminListAliases()})
 }
 
@@ -261,6 +276,8 @@ func (s *Server) handleAdminDeleteReputationAlias(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	admin, _ := auth.UserFromContext(r.Context())
+	s.recordAdminAudit(r.Context(), admin, "aliases", "delete_alias", r.PathValue("id"), "别名", "", "删除别名映射")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "aliases": s.rep.AdminListAliases()})
 }
 

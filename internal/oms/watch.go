@@ -14,6 +14,9 @@ import (
 // tickWatch groups armed watch jobs by userID so each account issues at most one
 // SyncCourses call per interval, respecting per-job watchIntervalMs (min 500ms).
 func (m *Manager) tickWatch(ctx context.Context) {
+	if gs, err := m.store.GetGlobalSettings(ctx); err == nil && gs != nil && gs.DispatchPaused {
+		return
+	}
 	jobs, err := m.store.ListArmedJobs(ctx)
 	if err != nil {
 		return

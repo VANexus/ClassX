@@ -157,6 +157,54 @@ func (s *MongoStore) TouchSnapshotChecked(ctx context.Context, snapshotID string
 	return err
 }
 
+func (s *MongoStore) ListAllTemplates(ctx context.Context) ([]TemplateDoc, error) {
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cur, err := s.templates.Find(opCtx, bson.M{}, options.Find().SetSort(bson.D{{Key: "updated_at", Value: -1}}).SetProjection(bson.M{"raw_html_gzip": 0}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(opCtx)
+	var out []TemplateDoc
+	if err := cur.All(opCtx, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *MongoStore) DeleteTemplateByID(ctx context.Context, templateID string) (int, error) {
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := s.bindings.DeleteMany(opCtx, bson.M{"template_id": templateID})
+	if err != nil {
+		return 0, err
+	}
+	_, err = s.templates.DeleteOne(opCtx, bson.M{"template_id": templateID})
+	return int(res.DeletedCount), err
+}
+
+func (s *MongoStore) ListAllBindings(ctx context.Context) ([]UserBindingDoc, error) {
+	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cur, err := s.bindings.Find(opCtx, bson.M{})
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(opCtx)
+	var out []UserBindingDoc
+	if err := cur.All(opCtx, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *MongoStore) CountSnapshotsTotal(ctx context.Context) (int, error) {
+	opCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	n, err := s.snapshots.CountDocuments(opCtx, bson.M{})
+	return int(n), err
+}
+
 func (s *MongoStore) Ping(ctx context.Context) error {
 	opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()

@@ -234,3 +234,27 @@ type Actor struct {
 	ID   string
 	Name string
 }
+
+type GapItem struct {
+	CourseName      string   `json:"courseName"`
+	Teacher         string   `json:"teacher"`
+	Campus          string   `json:"campus,omitempty"`
+	Category        string   `json:"category,omitempty"`
+	ClassCount      int      `json:"classCount"`
+	GapType         string   `json:"gapType"` // "unmatched" | "low_sample"
+	MatchLevel      string   `json:"matchLevel,omitempty"`
+	ExistingEntryID string   `json:"existingEntryId,omitempty"`
+	Score           *float64 `json:"score,omitempty"`
+	SampleCount     int      `json:"sampleCount,omitempty"`
+}
+
+type GapReport struct {
+	TotalCourses   int       `json:"totalCourses"`
+	MatchedExact   int       `json:"matchedExact"`
+	MatchedTeacher int       `json:"matchedTeacher"`
+	MatchedCourse  int       `json:"matchedCourse"`
+	UnmatchedCount int       `json:"unmatchedCount"`
+	LowSampleCount int       `json:"lowSampleCount"`
+	CoveragePct    float64   `json:"coveragePct"`
+	Gaps           []GapItem `json:"gaps"`
+}

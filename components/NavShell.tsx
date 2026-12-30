@@ -24,7 +24,7 @@ const items = [
   { href: "/plan", label: "学业方案", icon: GraduationCap },
   { href: "/courses", label: "选课工作台", icon: CalendarRange },
   { href: "/connect", label: "教务连接", icon: Link2 },
-  { href: "/admin/schedule", label: "管理中心", icon: Settings2, matchPrefix: "/admin" },
+  { href: "/admin", label: "管理中心", icon: Settings2, matchPrefix: "/admin" },
 ];
 
 export function Brand() {
@@ -56,6 +56,7 @@ export function NavShell({
   const menu = useRef<HTMLDetailsElement>(null);
   const [leaving, startLeaving] = useTransition();
   const [failed, setFailed] = useState(false);
+  const [nowMs] = useState(() => Date.now());
   const connected = displayJwxt === "active";
   const status = connected
     ? "教务已连接"
@@ -156,6 +157,57 @@ export function NavShell({
           </div>
         </div>
       </header>
+      {(() => {
+        const gs = session.settings;
+        if (!gs) return null;
+        const showAnnouncement =
+          Boolean(gs.announcementText?.trim()) &&
+          (!gs.announcementExpiresAt || gs.announcementExpiresAt > nowMs);
+        const showFlags = Boolean(gs.dispatchPaused || gs.maintenanceMode);
+        if (!showAnnouncement && !showFlags) return null;
+        const levelColor =
+          gs.announcementLevel === "critical"
+            ? { bg: "rgba(220,38,38,0.12)", fg: "#991b1b", border: "rgba(220,38,38,0.32)" }
+            : gs.announcementLevel === "warning"
+              ? { bg: "rgba(217,119,6,0.12)", fg: "#92400e", border: "rgba(217,119,6,0.32)" }
+              : { bg: "rgba(15,118,110,0.10)", fg: "var(--accent-ink)", border: "rgba(15,118,110,0.28)" };
+        return (
+          <div style={{ maxWidth: 1280, margin: "10px auto 0", padding: "0 20px", display: "grid", gap: 6 }}>
+            {showFlags && (
+              <div
+                role="status"
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  padding: "7px 14px",
+                  borderRadius: 10,
+                  background: "rgba(217,119,6,0.12)",
+                  color: "#92400e",
+                  border: "1px solid rgba(217,119,6,0.32)",
+                }}
+              >
+                {gs.maintenanceMode && "系统当前处于维护只读模式（普通用户暂不可修改任务/偏好/教务绑定）。 "}
+                {gs.dispatchPaused && "全站自动开抢与捡漏巡检已临时暂停（熔断保护中）。"}
+              </div>
+            )}
+            {showAnnouncement && (
+              <div
+                role="status"
+                style={{
+                  fontSize: 13,
+                  padding: "8px 14px",
+                  borderRadius: 10,
+                  background: levelColor.bg,
+                  color: levelColor.fg,
+                  border: `1px solid ${levelColor.border}`,
+                }}
+              >
+                {gs.announcementText}
+              </div>
+            )}
+          </div>
+        );
+      })()}
       <nav className={styles.mobile} aria-label="移动导航">
         {links}
       </nav>

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -29,6 +30,7 @@ type Store struct {
 	events   map[string][]store.JobEvent
 	outbox   []store.OutboxEntry
 	prefs    map[string]store.AcademicPrefs
+	audits   []store.AdminAuditLog
 	nextID   int64
 }
 
@@ -45,14 +47,17 @@ func New() *Store {
 		invites:  make(map[string]store.InviteCode),
 		accounts: make(map[string]store.JwxtAccount),
 		settings: store.GlobalSettings{
-			SelectionTerm:       "2026-2027-2",
-			RoundNumber:         4,
-			FireMode:            "auto",
-			LeadMs:              20,
-			WaveIntervalMs:      35,
-			MaxWaves:            12,
-			MaxConcurrentGroups: 2,
-			Version:             1,
+			SelectionTerm:         "2026-2027-2",
+			RoundNumber:           4,
+			FireMode:              "auto",
+			LeadMs:                20,
+			WaveIntervalMs:        35,
+			MaxWaves:              12,
+			MaxConcurrentGroups:   2,
+			MaxArmedJobsPerUser:   8,
+			CurriculumCooldownMin: 10,
+			AnnouncementLevel:     "info",
+			Version:               1,
 		},
 		jobs:     make(map[string]store.Job),
 		targets:  make(map[string][]store.JobTarget),
@@ -170,16 +175,34 @@ func (s *Store) ListUsersForAdmin(context.Context) ([]store.AdminUserSummary, er
 	out := make([]store.AdminUserSummary, 0, len(s.users))
 	for _, u := range s.users {
 		st := store.JwxtDisconnected
+		var lastVerified int64
 		if a, ok := s.accounts[u.ID]; ok {
 			st = a.Status
+			lastVerified = a.LastVerifiedAt
 		}
-		armed := 0
+		armed, total, succeeded := 0, 0, 0
 		for _, j := range s.jobs {
-			if j.UserID == u.ID && (j.Status == store.JobArmed || j.Status == store.JobRunningPreflight || j.Status == store.JobRunningDispatched) {
+			if j.UserID != u.ID {
+				continue
+			}
+			if !j.Archived {
+				total++
+			}
+			if j.Status == store.JobSucceeded {
+				succeeded++
+			}
+			if j.Status == store.JobArmed || j.Status == store.JobRunningPreflight || j.Status == store.JobRunningDispatched {
 				armed++
 			}
 		}
-		out = append(out, store.AdminUserSummary{User: u, JwxtStatus: st, ArmedJobs: armed})
+		out = append(out, store.AdminUserSummary{
+			User:           u,
+			JwxtStatus:     st,
+			ArmedJobs:      armed,
+			TotalJobs:      total,
+			SucceededJobs:  succeeded,
+			LastVerifiedAt: lastVerified,
+		})
 	}
 	return out, nil
 }
@@ -1099,4 +1122,226 @@ func (s *Store) UpsertAcademicPrefs(_ context.Context, p store.AcademicPrefs) er
 	}
 	s.prefs[p.UserID] = p
 	return nil
+}
+
+func (s *Store) SetUserRole(_ context.Context, userID, role string, _ int64) error {
+	if role != "user" && role != "admin" {
+		return errors.New("无效的用户角色")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[userID]
+	if !ok {
+		return store.ErrNotFound
+	}
+	if u.Role == "admin" && role == "user" && !u.Disabled {
+		activeAdmins := 0
+		for _, cand := range s.users {
+			if cand.Role == "admin" && !cand.Disabled {
+				activeAdmins++
+			}
+		}
+		if activeAdmins <= 1 {
+			return errors.New("至少保留一名启用状态的管理员")
+		}
+	}
+	u.Role = role
+	s.users[userID] = u
+	return nil
+}
+
+func (s *Store) CountActiveArmedJobsByUser(_ context.Context, userID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, j := range s.jobs {
+		if j.UserID == userID && (j.Status == store.JobArmed || j.Status == store.JobRunningPreflight || j.Status == store.JobRunningDispatched) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (s *Store) ListAllJobsForAdmin(_ context.Context, f store.AdminJobFilter) ([]store.AdminJobSummary, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := strings.ToLower(strings.TrimSpace(f.Username))
+	all := make([]store.AdminJobSummary, 0, len(s.jobs))
+	for id, j := range s.jobs {
+		if !f.IncludeArchived && j.Archived {
+			continue
+		}
+		if f.Status != "" && j.Status != f.Status {
+			continue
+		}
+		if f.Mode != "" && j.Mode != f.Mode {
+			continue
+		}
+		u := s.users[j.UserID]
+		if q != "" && !strings.Contains(strings.ToLower(u.Username), q) &&
+			!strings.Contains(strings.ToLower(u.DisplayName), q) &&
+			!strings.Contains(strings.ToLower(j.Name), q) {
+			continue
+		}
+		cl := s.cloneJobLocked(id)
+		all = append(all, store.AdminJobSummary{
+			Job:         cl,
+			Username:    u.Username,
+			DisplayName: u.DisplayName,
+		})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].UpdatedAt > all[j].UpdatedAt })
+	total := len(all)
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return []store.AdminJobSummary{}, total, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return all[offset:end], total, nil
+}
+
+func (s *Store) GetJobForAdmin(_ context.Context, jobID string) (*store.AdminJobSummary, []store.Attempt, []store.JobEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[jobID]
+	if !ok {
+		return nil, nil, nil, store.ErrNotFound
+	}
+	u := s.users[j.UserID]
+	sum := store.AdminJobSummary{
+		Job:         s.cloneJobLocked(jobID),
+		Username:    u.Username,
+		DisplayName: u.DisplayName,
+	}
+	atts := append([]store.Attempt(nil), s.attempts[jobID]...)
+	evts := append([]store.JobEvent(nil), s.events[jobID]...)
+	return &sum, atts, evts, nil
+}
+
+func (s *Store) AdminForceCancelJob(ctx context.Context, jobID, reason string, nowMs int64) (string, string, error) {
+	s.mu.Lock()
+	j, ok := s.jobs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		return "", "", store.ErrNotFound
+	}
+	prev, err := s.CancelJob(ctx, j.UserID, jobID, reason, nowMs)
+	return j.UserID, prev, err
+}
+
+func (s *Store) AdminDisarmGlobalArmedJobs(_ context.Context, reason string, nowMs int64) (int, []string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	affected := 0
+	var preflight []string
+	for id, j := range s.jobs {
+		if j.Status == store.JobArmed {
+			j.Status = store.JobDraft
+			j.LastError = reason
+			j.Version++
+			j.UpdatedAt = nowMs
+			s.jobs[id] = j
+			affected++
+		} else if j.Status == store.JobRunningPreflight {
+			preflight = append(preflight, id)
+		}
+	}
+	return affected, preflight, nil
+}
+
+func (s *Store) GetAdminOverviewStats(_ context.Context) (*store.AdminOverviewStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stats := &store.AdminOverviewStats{
+		CatalogCourses: len(s.courses),
+		TotalInvites:   len(s.invites),
+		JobsByStatus:   map[string]int{},
+		TotalAuditLogs: len(s.audits),
+	}
+	for _, u := range s.users {
+		stats.TotalUsers++
+		if u.Disabled {
+			stats.DisabledUsers++
+		} else {
+			stats.ActiveUsers++
+			if u.Role == "admin" {
+				stats.AdminUsers++
+			}
+		}
+	}
+	for _, a := range s.accounts {
+		if a.Status == store.JwxtActive {
+			stats.ConnectedJwxt++
+		}
+	}
+	for _, ic := range s.invites {
+		if ic.MaxUses == 0 || ic.UsedCount < ic.MaxUses {
+			stats.ActiveInvites++
+		}
+	}
+	for _, j := range s.jobs {
+		stats.TotalJobs++
+		stats.JobsByStatus[j.Status]++
+	}
+	return stats, nil
+}
+
+func (s *Store) InsertAdminAudit(_ context.Context, log store.AdminAuditLog) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	log.ID = s.nextID
+	s.nextID++
+	s.audits = append(s.audits, log)
+	return nil
+}
+
+func (s *Store) ListAdminAudit(_ context.Context, f store.AdminAuditFilter) ([]store.AdminAuditLog, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	actor := strings.ToLower(strings.TrimSpace(f.Actor))
+	q := strings.ToLower(strings.TrimSpace(f.Query))
+	filtered := make([]store.AdminAuditLog, 0, len(s.audits))
+	for i := len(s.audits) - 1; i >= 0; i-- {
+		l := s.audits[i]
+		if f.Module != "" && l.Module != f.Module {
+			continue
+		}
+		if actor != "" && !strings.Contains(strings.ToLower(l.ActorName), actor) && !strings.Contains(strings.ToLower(l.ActorID), actor) {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(l.Action), q) &&
+			!strings.Contains(strings.ToLower(l.TargetLabel), q) &&
+			!strings.Contains(strings.ToLower(l.Reason), q) &&
+			!strings.Contains(strings.ToLower(l.Summary), q) {
+			continue
+		}
+		filtered = append(filtered, l)
+	}
+	total := len(filtered)
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return []store.AdminAuditLog{}, total, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return filtered[offset:end], total, nil
 }

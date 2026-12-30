@@ -9,6 +9,7 @@ const nextConfig: NextConfig = {
   experimental: {
     serverActions: {
       bodySizeLimit: "16mb",
+      allowedOrigins: ["172.18.88.5", "127.0.0.1:13100", "localhost:13100"],
     },
   },
   async rewrites() {

@@ -160,6 +160,9 @@ func (m *Manager) Run(ctx context.Context) {
 }
 
 func (m *Manager) tickScheduled(ctx context.Context) {
+	if gs, err := m.store.GetGlobalSettings(ctx); err == nil && gs != nil && gs.DispatchPaused {
+		return
+	}
 	jobs, err := m.store.ListArmedJobs(ctx)
 	if err != nil {
 		return
@@ -195,6 +198,9 @@ func (m *Manager) tickScheduled(ctx context.Context) {
 }
 
 func (m *Manager) FireNow(ctx context.Context, userID, jobID string) error {
+	if gs, err := m.store.GetGlobalSettings(ctx); err == nil && gs != nil && gs.DispatchPaused {
+		return errors.New("全站抢课已暂停（熔断保护中）")
+	}
 	job, err := m.store.GetJob(ctx, userID, jobID)
 	if err != nil {
 		return err

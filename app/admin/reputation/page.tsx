@@ -1,5 +1,9 @@
 import { Suspense } from "react";
-import { getAdminReputationAudit, getAdminReputationPage } from "@/lib/server/data";
+import {
+  getAdminReputationAudit,
+  getAdminReputationGaps,
+  getAdminReputationPage,
+} from "@/lib/server/data";
 import { ReputationCmsClient } from "./ReputationCmsClient";
 
 async function ReputationContent({
@@ -18,9 +22,10 @@ async function ReputationContent({
     manualOnly: str("manualOnly") === "true",
   };
   const page = Number(str("page", "1")) || 1;
-  const [data, logs] = await Promise.all([
+  const [data, logs, gaps] = await Promise.all([
     getAdminReputationPage({ ...query, page, pageSize: 25 }),
     getAdminReputationAudit(60),
+    getAdminReputationGaps().catch(() => null),
   ]);
 
   return (
@@ -33,6 +38,7 @@ async function ReputationContent({
       initialCampuses={data.campuses ?? []}
       initialStats={data.stats}
       initialLogs={logs}
+      initialGaps={gaps}
       initialDegraded={data.degraded}
       initialQuery={query}
     />

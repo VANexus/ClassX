@@ -120,4 +120,52 @@ func (m *MemoryStore) TouchSnapshotChecked(_ context.Context, snapshotID string,
 	return nil
 }
 
+func (m *MemoryStore) ListAllTemplates(_ context.Context) ([]TemplateDoc, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]TemplateDoc, 0, len(m.templates))
+	for _, t := range m.templates {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
+	return out, nil
+}
+
+func (m *MemoryStore) DeleteTemplateByID(_ context.Context, templateID string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := 0
+	for uid, b := range m.bindings {
+		if b.TemplateID == templateID {
+			delete(m.bindings, uid)
+			removed++
+		}
+	}
+	if h, ok := m.byID[templateID]; ok {
+		delete(m.templates, h)
+		delete(m.byID, templateID)
+	}
+	return removed, nil
+}
+
+func (m *MemoryStore) ListAllBindings(_ context.Context) ([]UserBindingDoc, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]UserBindingDoc, 0, len(m.bindings))
+	for _, b := range m.bindings {
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CountSnapshotsTotal(_ context.Context) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, list := range m.snapshots {
+		n += len(list)
+	}
+	return n, nil
+}
+
 func (m *MemoryStore) Ping(context.Context) error { return nil }

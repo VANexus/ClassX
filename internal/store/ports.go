@@ -11,6 +11,7 @@ type IdentityStore interface {
 	GetSessionUser(ctx context.Context, tokenHash string, nowMs int64) (*User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	ListUsersForAdmin(ctx context.Context) ([]AdminUserSummary, error)
+	SetUserRole(ctx context.Context, userID, role string, nowMs int64) error
 	KickUser(ctx context.Context, userID string, nowMs int64) (cancelledJobIDs []string, err error)
 	UnbanUser(ctx context.Context, userID string) error
 
@@ -74,6 +75,19 @@ type JobStore interface {
 	AddJobEvent(ctx context.Context, e JobEvent) error
 	JobEvents(ctx context.Context, userID, jobID string) ([]JobEvent, error)
 	ListAttempts(ctx context.Context, userID, jobID string) ([]Attempt, error)
+
+	CountActiveArmedJobsByUser(ctx context.Context, userID string) (int, error)
+	ListAllJobsForAdmin(ctx context.Context, f AdminJobFilter) ([]AdminJobSummary, int, error)
+	GetJobForAdmin(ctx context.Context, jobID string) (*AdminJobSummary, []Attempt, []JobEvent, error)
+	AdminForceCancelJob(ctx context.Context, jobID, reason string, nowMs int64) (userID, prevStatus string, err error)
+	AdminDisarmGlobalArmedJobs(ctx context.Context, reason string, nowMs int64) (affected int, preflightIDs []string, err error)
+}
+
+// AdminAuditStore manages unified admin observability & immutable audit trails.
+type AdminAuditStore interface {
+	GetAdminOverviewStats(ctx context.Context) (*AdminOverviewStats, error)
+	InsertAdminAudit(ctx context.Context, log AdminAuditLog) error
+	ListAdminAudit(ctx context.Context, f AdminAuditFilter) ([]AdminAuditLog, int, error)
 }
 
 // OutboxStore handles the PostgreSQL transactional outbox feeding MongoDB asynchronously.
@@ -98,6 +112,7 @@ type Store interface {
 	JobStore
 	OutboxStore
 	AcademicPrefsStore
+	AdminAuditStore
 	Ping(ctx context.Context) error
 	Close()
 }

@@ -151,7 +151,10 @@ func (s *Store) ListUsersForAdmin(ctx context.Context) ([]store.AdminUserSummary
 	rows, err := s.pool.Query(ctx, `
 		SELECT u.id, u.username, u.display_name, u.role, u.disabled, u.created_at,
 		       COALESCE(a.status, 'disconnected'),
-		       (SELECT COUNT(*)::int FROM jobs j WHERE j.user_id = u.id AND j.status IN ('armed', 'running_preflight', 'running_dispatched'))
+		       COALESCE(a.last_verified_at, 0),
+		       (SELECT COUNT(*)::int FROM jobs j WHERE j.user_id = u.id AND j.status IN ('armed', 'running_preflight', 'running_dispatched')),
+		       (SELECT COUNT(*)::int FROM jobs j WHERE j.user_id = u.id AND NOT j.archived),
+		       (SELECT COUNT(*)::int FROM jobs j WHERE j.user_id = u.id AND j.status = 'succeeded')
 		FROM users u
 		LEFT JOIN jwxt_accounts a ON a.user_id = u.id
 		ORDER BY u.created_at DESC`)
@@ -162,7 +165,10 @@ func (s *Store) ListUsersForAdmin(ctx context.Context) ([]store.AdminUserSummary
 	out := []store.AdminUserSummary{}
 	for rows.Next() {
 		var rec store.AdminUserSummary
-		if err := rows.Scan(&rec.ID, &rec.Username, &rec.DisplayName, &rec.Role, &rec.Disabled, &rec.CreatedAt, &rec.JwxtStatus, &rec.ArmedJobs); err != nil {
+		if err := rows.Scan(
+			&rec.ID, &rec.Username, &rec.DisplayName, &rec.Role, &rec.Disabled, &rec.CreatedAt,
+			&rec.JwxtStatus, &rec.LastVerifiedAt, &rec.ArmedJobs, &rec.TotalJobs, &rec.SucceededJobs,
+		); err != nil {
 			return nil, err
 		}
 		out = append(out, rec)

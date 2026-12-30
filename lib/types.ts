@@ -399,14 +399,16 @@ export type GlobalSettings = {
   maxWaves: number;
   maxConcurrentGroups: number;
   catalogSyncedAt: number;
-};
-
-export type ReadyStatus = {
-  ok: boolean;
-  postgres: string;
-  redis: string;
-  engine: string;
-  mongo: string;
+  inviteRequired?: boolean | null;
+  effectiveInviteRequired?: boolean;
+  maxArmedJobsPerUser?: number;
+  curriculumCooldownMin?: number;
+  dispatchPaused?: boolean;
+  maintenanceMode?: boolean;
+  announcementText?: string;
+  announcementLevel?: "info" | "warning" | "critical";
+  announcementExpiresAt?: number;
+  version?: number;
 };
 
 export type InviteCode = {
@@ -415,11 +417,140 @@ export type InviteCode = {
   usedCount: number;
   expiresAt: number;
   note: string;
+  createdBy?: string;
+  createdAt?: number;
 };
 
 export type AdminUser = User & {
   jwxtStatus: string;
   armedJobs: number;
+  totalJobs?: number;
+  succeededJobs?: number;
+  lastVerifiedAt?: number;
+  isBootstrapAdmin?: boolean;
+};
+
+export type AdminJobSummary = Job & {
+  username: string;
+  displayName?: string;
+};
+
+export type AdminAuditLog = {
+  id: number;
+  actorId: string;
+  actorName: string;
+  module: string;
+  action: string;
+  targetId: string;
+  targetLabel: string;
+  reason: string;
+  summary: string;
+  createdAt: number;
+};
+
+export type AdminOverviewStats = {
+  totalUsers: number;
+  activeUsers: number;
+  disabledUsers: number;
+  adminUsers: number;
+  connectedJwxt: number;
+  catalogCourses: number;
+  totalInvites: number;
+  activeInvites: number;
+  totalJobs: number;
+  jobsByStatus: Record<string, number>;
+  totalAuditLogs: number;
+};
+
+export type AdminCurriculumStats = {
+  templateCount: number;
+  bindingCount: number;
+  snapshotCount: number;
+  fallbackBindingCount: number;
+  fallbackRatePct: number;
+};
+
+export type AdminTemplateSummary = {
+  templateId: string;
+  planTitle: string;
+  college: string;
+  hashPrefix: string;
+  courseCount: number;
+  bindingCount: number;
+  updatedAt: number;
+  earliestExpiresAt: number;
+};
+
+export type AdminCurriculumOverview = {
+  stats: AdminCurriculumStats;
+  templates: AdminTemplateSummary[];
+};
+
+export type ReputationGapItem = {
+  courseName: string;
+  teacher: string;
+  campus?: string;
+  category?: string;
+  classCount: number;
+  gapType: "unmatched" | "low_sample";
+  matchLevel?: string;
+  existingEntryId?: string;
+  score?: number;
+  sampleCount?: number;
+};
+
+export type ReputationGapReport = {
+  totalCourses: number;
+  matchedExact: number;
+  matchedTeacher: number;
+  matchedCourse: number;
+  unmatchedCount: number;
+  lowSampleCount: number;
+  coveragePct: number;
+  gaps: ReputationGapItem[];
+};
+
+export type AdminOverview = {
+  stats: AdminOverviewStats;
+  settings: GlobalSettings;
+  reputation: {
+    vault: ReputationStats;
+    degraded: boolean;
+    coverage: Omit<ReputationGapReport, "gaps">;
+  } | null;
+  curriculum: AdminCurriculumStats | null;
+  audits: AdminAuditLog[];
+  health: ReadyStatus & {
+    postgresMs: number;
+    redisMs: number;
+    engineMs: number;
+    mongoMs: number;
+  };
+};
+
+export type AdminUserDetail = {
+  user: User;
+  isBootstrapAdmin: boolean;
+  jwxtStatus: string;
+  jwxtLastError: string;
+  lastVerifiedAt: number;
+  prefs: AcademicPrefs | null;
+  binding: {
+    hasBinding: boolean;
+    templateId?: string;
+    planTitle?: string;
+    fetchedAt?: number;
+    expiresAt?: number;
+  } | null;
+  jobs: Job[];
+};
+
+export type ReadyStatus = {
+  ok: boolean;
+  postgres: string;
+  redis: string;
+  engine: string;
+  mongo: string;
 };
 
 export type PersonalCourse = {

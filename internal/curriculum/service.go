@@ -81,9 +81,7 @@ type sfFetchResult struct {
 	sessionExpired bool
 }
 
-// GetDiagnostic builds a three-source academic diagnostic.
-// When allowFetch is false it strictly reads cached MongoDB documents (zero JWXT requests).
-// When forceRefresh is true it enforces a 10-minute Redis cooldown and singleflight deduplication.
+// GetDiagnosticWithCooldown builds a three-source academic diagnostic with a configurable refresh cooldown.
 func (s *Service) GetDiagnostic(
 	ctx context.Context,
 	userID, studentNo, cookie, selectionTerm string,
@@ -93,11 +91,28 @@ func (s *Service) GetDiagnostic(
 	allowFetch, forceRefresh bool,
 	nowMs int64,
 ) (*Diagnostic, error) {
+	return s.GetDiagnosticWithCooldown(ctx, userID, studentNo, cookie, selectionTerm, enrolled, catalog, prefs, allowFetch, forceRefresh, RefreshCooldown, nowMs)
+}
+
+// GetDiagnosticWithCooldown builds a three-source academic diagnostic using the provided cooldown duration.
+func (s *Service) GetDiagnosticWithCooldown(
+	ctx context.Context,
+	userID, studentNo, cookie, selectionTerm string,
+	enrolled []jwxt.EnrolledCourse,
+	catalog []store.Course,
+	prefs *store.AcademicPrefs,
+	allowFetch, forceRefresh bool,
+	cooldown time.Duration,
+	nowMs int64,
+) (*Diagnostic, error) {
 	if s.store == nil {
 		return nil, errors.New("培养方案缓存服务暂不可用")
 	}
+	if cooldown <= 0 {
+		cooldown = RefreshCooldown
+	}
 	if forceRefresh && s.bus != nil {
-		allowed, retryAfter, err := s.bus.TryAcquireCooldown(ctx, "plan:refresh:"+userID, RefreshCooldown)
+		allowed, retryAfter, err := s.bus.TryAcquireCooldown(ctx, "plan:refresh:"+userID, cooldown)
 		if err == nil && !allowed {
 			secs := int(math.Ceil(retryAfter.Seconds()))
 			if secs < 1 {
@@ -210,6 +225,136 @@ func (s *Service) GetDiagnostic(
 
 	snaps, _ := s.store.ListSnapshots(ctx, userID, 12)
 	return buildDiagnostic(studentNo, selectionTerm, res.tpl, res.bind, res.latest, snaps, enrolled, catalog, prefs, res.degradedReason), nil
+}
+
+type AdminTemplateSummary struct {
+	TemplateID   string `json:"templateId"`
+	PlanTitle    string `json:"planTitle"`
+	College      string `json:"college"`
+	HashPrefix   string `json:"hashPrefix"`
+	CourseCount  int    `json:"courseCount"`
+	BindingCount int    `json:"bindingCount"`
+	UpdatedAt    int64  `json:"updatedAt"`
+	EarliestExp  int64  `json:"earliestExpiresAt"`
+}
+
+type AdminCurriculumStats struct {
+	TemplateCount        int     `json:"templateCount"`
+	BindingCount         int     `json:"bindingCount"`
+	SnapshotCount        int     `json:"snapshotCount"`
+	FallbackBindingCount int     `json:"fallbackBindingCount"`
+	FallbackRatePct      float64 `json:"fallbackRatePct"`
+}
+
+type AdminCurriculumOverview struct {
+	Stats     AdminCurriculumStats   `json:"stats"`
+	Templates []AdminTemplateSummary `json:"templates"`
+}
+
+type UserBindingSummary struct {
+	HasBinding bool   `json:"hasBinding"`
+	TemplateID string `json:"templateId,omitempty"`
+	PlanTitle  string `json:"planTitle,omitempty"`
+	FetchedAt  int64  `json:"fetchedAt,omitempty"`
+	ExpiresAt  int64  `json:"expiresAt,omitempty"`
+}
+
+func (s *Service) AdminOverview(ctx context.Context) (*AdminCurriculumOverview, error) {
+	if s.store == nil {
+		return nil, errors.New("培养方案缓存服务暂不可用")
+	}
+	templates, err := s.store.ListAllTemplates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bindings, err := s.store.ListAllBindings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snapCount, _ := s.store.CountSnapshotsTotal(ctx)
+
+	counts := make(map[string]int, len(templates))
+	earliest := make(map[string]int64, len(templates))
+	fallback := 0
+	for _, b := range bindings {
+		counts[b.TemplateID]++
+		if b.ExpiresAt > 0 {
+			if cur, ok := earliest[b.TemplateID]; !ok || b.ExpiresAt < cur {
+				earliest[b.TemplateID] = b.ExpiresAt
+			}
+		}
+		if latest, e := s.store.GetLatestSnapshot(ctx, b.UserID); e == nil && (latest == nil || latest.Source == SourceFallbackTimetable) {
+			fallback++
+		}
+	}
+	rate := 0.0
+	if len(bindings) > 0 {
+		rate = math.Round(float64(fallback)*1000/float64(len(bindings))) / 10
+	}
+	items := make([]AdminTemplateSummary, 0, len(templates))
+	for _, t := range templates {
+		hashPrefix := t.ContentSHA256
+		if len(hashPrefix) > 12 {
+			hashPrefix = hashPrefix[:12]
+		}
+		college := ""
+		courseCount := 0
+		if t.ParsedPlan != nil {
+			college = t.ParsedPlan.College
+			courseCount = len(t.ParsedPlan.Courses)
+		}
+		items = append(items, AdminTemplateSummary{
+			TemplateID:   t.TemplateID,
+			PlanTitle:    t.PlanTitle,
+			College:      college,
+			HashPrefix:   hashPrefix,
+			CourseCount:  courseCount,
+			BindingCount: counts[t.TemplateID],
+			UpdatedAt:    t.UpdatedAt,
+			EarliestExp:  earliest[t.TemplateID],
+		})
+	}
+	return &AdminCurriculumOverview{
+		Stats: AdminCurriculumStats{
+			TemplateCount:        len(templates),
+			BindingCount:         len(bindings),
+			SnapshotCount:        snapCount,
+			FallbackBindingCount: fallback,
+			FallbackRatePct:      rate,
+		},
+		Templates: items,
+	}, nil
+}
+
+func (s *Service) AdminInvalidateTemplate(ctx context.Context, templateID string) (int, error) {
+	if s.store == nil {
+		return 0, errors.New("培养方案缓存服务暂不可用")
+	}
+	return s.store.DeleteTemplateByID(ctx, templateID)
+}
+
+func (s *Service) AdminClearUserCooldown(ctx context.Context, userID string) error {
+	if s.bus == nil {
+		return nil
+	}
+	return s.bus.ReleaseCooldown(ctx, "plan:refresh:"+userID)
+}
+
+func (s *Service) GetUserBindingSummary(ctx context.Context, userID string) UserBindingSummary {
+	if s.store == nil {
+		return UserBindingSummary{}
+	}
+	b, err := s.store.GetBinding(ctx, userID)
+	if err != nil || b == nil {
+		return UserBindingSummary{}
+	}
+	return UserBindingSummary{
+		HasBinding: true,
+		TemplateID: b.TemplateID,
+		PlanTitle:  b.PlanTitle,
+		FetchedAt:  b.FetchedAt,
+		ExpiresAt:  b.ExpiresAt,
+	}
 }
 
 func appendReason(cur, add string) string {

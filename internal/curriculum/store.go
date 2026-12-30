@@ -15,5 +15,10 @@ type Store interface {
 	InsertSnapshot(ctx context.Context, doc ProgressSnapshotDoc) error
 	TouchSnapshotChecked(ctx context.Context, snapshotID string, checkedAtMs int64) error
 
+	ListAllTemplates(ctx context.Context) ([]TemplateDoc, error)
+	DeleteTemplateByID(ctx context.Context, templateID string) (int, error)
+	ListAllBindings(ctx context.Context) ([]UserBindingDoc, error)
+	CountSnapshotsTotal(ctx context.Context) (int, error)
+
 	Ping(ctx context.Context) error
 }

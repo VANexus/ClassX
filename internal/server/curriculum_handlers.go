@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"socl-x/internal/auth"
 	"socl-x/internal/curriculum"
@@ -74,8 +75,12 @@ func (s *Server) handleSyncPlan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请先连接教务系统后再同步培养方案"})
 		return
 	}
-	diag, err := s.curriculum.GetDiagnostic(
-		r.Context(), userID, studentNo, cookie, term, enrolled, catalog, prefs, true, true, s.clk.NowUnixMs(),
+	cooldown := curriculum.RefreshCooldown
+	if gs, err := s.store.GetGlobalSettings(r.Context()); err == nil && gs != nil && gs.CurriculumCooldownMin > 0 {
+		cooldown = time.Duration(gs.CurriculumCooldownMin) * time.Minute
+	}
+	diag, err := s.curriculum.GetDiagnosticWithCooldown(
+		r.Context(), userID, studentNo, cookie, term, enrolled, catalog, prefs, true, true, cooldown, s.clk.NowUnixMs(),
 	)
 	if err != nil {
 		var cdErr curriculum.CooldownError

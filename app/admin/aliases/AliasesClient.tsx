@@ -1,6 +1,7 @@
 "use client";
 
 import { Plus, Trash2 } from "lucide-react";
+import { useSearchParams } from "next/navigation";
 import { useState, useTransition } from "react";
 import { deleteAliasAction, upsertAliasAction } from "@/app/actions/admin";
 import type { ReputationAlias } from "@/lib/types";
@@ -12,8 +13,11 @@ export function AliasesClient({ initialAliases }: { initialAliases: ReputationAl
     setPrevInitial(initialAliases);
     setAliases(initialAliases);
   }
-  const [kind, setKind] = useState<"course" | "teacher">("teacher");
-  const [from, setFrom] = useState("");
+  const searchParams = useSearchParams();
+  const initialKind = searchParams.get("kind") === "course" ? "course" : "teacher";
+  const initialRaw = searchParams.get("raw") ?? "";
+  const [kind, setKind] = useState<"course" | "teacher">(initialKind);
+  const [from, setFrom] = useState(initialRaw);
   const [to, setTo] = useState("");
   const [note, setNote] = useState("");
   const [msg, setMsg] = useState("");

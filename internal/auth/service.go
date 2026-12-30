@@ -49,6 +49,23 @@ func (s *Service) isAdmin(studentNo string) bool {
 	return s.cfg.Admins[studentNo]
 }
 
+func (s *Service) IsBootstrapAdmin(studentNo string) bool {
+	return s.cfg.Admins[studentNo]
+}
+
+func (s *Service) DefaultInviteRequired() bool {
+	return s.cfg.InviteRequired
+}
+
+func (s *Service) effectiveInviteRequired(ctx context.Context) bool {
+	if ss, ok := s.store.(store.ScheduleStore); ok {
+		if gs, err := ss.GetGlobalSettings(ctx); err == nil && gs != nil && gs.InviteRequired != nil {
+			return *gs.InviteRequired
+		}
+	}
+	return s.cfg.InviteRequired
+}
+
 // LoginWithVerifiedCookie enforces that identity comes strictly from the portal profile.
 func (s *Service) LoginWithVerifiedCookie(
 	ctx context.Context,
@@ -87,7 +104,7 @@ func (s *Service) LoginWithVerifiedCookie(
 
 	u, _, err := s.store.EnrollOrGetUser(
 		ctx, verifiedID, strings.TrimSpace(realName), "user", strings.TrimSpace(inviteCode),
-		s.cfg.InviteRequired, s.isAdmin(verifiedID), nowMs,
+		s.effectiveInviteRequired(ctx), s.isAdmin(verifiedID), nowMs,
 	)
 	if err != nil {
 		return nil, "", err

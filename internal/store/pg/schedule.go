@@ -13,12 +13,20 @@ func (s *Store) GetGlobalSettings(ctx context.Context) (*store.GlobalSettings, e
 	err := s.pool.QueryRow(ctx, `
 		SELECT selection_term, round_number, auto_next, fire_mode, round_checked_at,
 		       round_sync_error, fire_at, lead_ms, wave_interval_ms, max_waves,
-		       max_concurrent_groups, catalog_synced_at, version
+		       max_concurrent_groups, catalog_synced_at,
+		       invite_required, max_armed_jobs_per_user, curriculum_cooldown_min,
+		       dispatch_paused, maintenance_mode,
+		       announcement_text, announcement_level, announcement_expires_at,
+		       version
 		FROM global_settings WHERE id = 1`,
 	).Scan(
 		&gs.SelectionTerm, &gs.RoundNumber, &gs.AutoNext, &gs.FireMode, &gs.RoundCheckedAt,
 		&gs.RoundSyncError, &gs.FireAt, &gs.LeadMs, &gs.WaveIntervalMs, &gs.MaxWaves,
-		&gs.MaxConcurrentGroups, &gs.CatalogSyncedAt, &gs.Version,
+		&gs.MaxConcurrentGroups, &gs.CatalogSyncedAt,
+		&gs.InviteRequired, &gs.MaxArmedJobsPerUser, &gs.CurriculumCooldownMin,
+		&gs.DispatchPaused, &gs.MaintenanceMode,
+		&gs.AnnouncementText, &gs.AnnouncementLevel, &gs.AnnouncementExpiresAt,
+		&gs.Version,
 	)
 	if err != nil {
 		return nil, err
@@ -48,6 +56,15 @@ func (s *Store) SaveGlobalSettings(ctx context.Context, gs store.GlobalSettings,
 		return nil, err
 	}
 
+	if gs.MaxArmedJobsPerUser <= 0 {
+		gs.MaxArmedJobsPerUser = 8
+	}
+	if gs.CurriculumCooldownMin <= 0 {
+		gs.CurriculumCooldownMin = 10
+	}
+	if gs.AnnouncementLevel == "" {
+		gs.AnnouncementLevel = "info"
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE global_settings SET
 			selection_term = $1,
@@ -62,12 +79,24 @@ func (s *Store) SaveGlobalSettings(ctx context.Context, gs store.GlobalSettings,
 			max_waves = $10,
 			max_concurrent_groups = $11,
 			catalog_synced_at = $12,
+			invite_required = $13,
+			max_armed_jobs_per_user = $14,
+			curriculum_cooldown_min = $15,
+			dispatch_paused = $16,
+			maintenance_mode = $17,
+			announcement_text = $18,
+			announcement_level = $19,
+			announcement_expires_at = $20,
 			version = version + 1,
-			updated_at = $13
+			updated_at = $21
 		WHERE id = 1`,
 		gs.SelectionTerm, gs.RoundNumber, gs.AutoNext, gs.FireMode, gs.RoundCheckedAt,
 		gs.RoundSyncError, gs.FireAt, gs.LeadMs, gs.WaveIntervalMs, gs.MaxWaves,
-		gs.MaxConcurrentGroups, gs.CatalogSyncedAt, nowMs,
+		gs.MaxConcurrentGroups, gs.CatalogSyncedAt,
+		gs.InviteRequired, gs.MaxArmedJobsPerUser, gs.CurriculumCooldownMin,
+		gs.DispatchPaused, gs.MaintenanceMode,
+		gs.AnnouncementText, gs.AnnouncementLevel, gs.AnnouncementExpiresAt,
+		nowMs,
 	); err != nil {
 		return nil, err
 	}
